@@ -67,11 +67,26 @@ class TestSwitchOrdering(unittest.TestCase):
              patch("app.subprocess.Popen", return_value=FakeProc()) as mock_popen, \
              patch("builtins.open"):
             self.manager.switch("flashnext")
-        # The previous model's port (8080 for inkling2) must be waited
-        # free before starting the target (now on its own port 8081).
-        self.manager.wait_port_free_fn.assert_called_once_with(8080)
+        # Every non-target model's port is waited free before starting the
+        # target: qwen27b (1234) and inkling2 (8080), in registry order.
+        waited = [c.args[0] for c in self.manager.wait_port_free_fn.call_args_list if c.args]
+        self.assertEqual(waited, [1234, 8080])
         # And Popen was used (start ran), without spawning anything real.
         mock_popen.assert_called_once()
+
+    def test_switch_stops_all_non_target_models(self):
+        # A model can be running without being tracked (qwen27b auto-starts via
+        # systemd on reboot, or was started by hand). switch() must stop EVERY
+        # other model, not just the tracked current, or a leftover holds VRAM.
+        with patch("app.subprocess.run") as mock_run, \
+             patch("app.subprocess.Popen", return_value=FakeProc()), \
+             patch("builtins.open"):
+            mock_run.return_value = MagicMock(returncode=0)
+            result = self.manager.switch("flashnext")  # current=inkling2
+        self.assertTrue(result["success"])
+        # qwen27b (systemd) is stopped even though it is not the "current" model.
+        mock_run.assert_any_call(["systemctl", "--user", "stop", "llama-server"],
+                                 capture_output=True, text=True)
 
     def test_health_poll_timeout_reports_failure(self):
         calls = []

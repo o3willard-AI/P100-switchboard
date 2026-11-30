@@ -178,16 +178,19 @@ class ModelManager:
         if current == target:
             return {"success": True, "current": current, "already": True}
 
-        # Stop current; wait for the previous model's port to actually
-        # free before starting the target (protects against a crashed
-        # server or a restart orphan still holding the port).
-        if current and current in MODELS:
-            _ = self.stop(current)
-            if not self.wait_port_free_fn(MODELS[current]["port"]):
+        # Stop EVERY other model, not just the tracked current: a model can be
+        # running without being tracked (qwen27b auto-starts via systemd on
+        # reboot, or one was started by hand), and a leftover would hold VRAM and
+        # make the target OOM.
+        for mid, spec in MODELS.items():
+            if mid == target:
+                continue
+            _ = self.stop(mid)
+            if not self.wait_port_free_fn(spec["port"]):
                 self._last_error = (
-                    f"could not free port {MODELS[current]['port']} "
-                    f"({current} still listening — try restarting the app "
-                    f"or stopping {current} manually)"
+                    f"could not free port {spec['port']} "
+                    f"({mid} still listening — try restarting the app "
+                    f"or stopping {mid} manually)"
                 )
                 return {"success": False, "current": current, "error": self._last_error}
 
