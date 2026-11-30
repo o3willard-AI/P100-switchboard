@@ -17,11 +17,15 @@ switching between them a one-click operation instead of a manual
 |---|---|---|---|---|---|---|
 | `qwen27b` | Qwen3.8-27B (Kmic fork, `--reasoning off`) | `systemctl --user start llama-server` | `systemctl --user stop llama-server` | 1234 | `/health` | ~60s |
 | `inkling2` | Inkling 2 Mini @ 256k | `bash engine-inkling2/run.sh /data/inkling2 256k` | kill its process group | 8080 | `/health` | ~30s |
-| `flashnext` | Flash-Next (UD-Q4_K_XL, 32G Coder) | `bash run.sh /data/flash-next` | kill its process group | 8080 | `/health` | ~5 min |
+| `flashnext` | Flash-Next (UD-Q4_K_XL, 32G Coder) | `bash run.sh /data/flash-next --port 8081` | kill its process group | 8081 | `/health` | ~5 min |
 
 Both `run.sh` scripts live in `~/Scream-P100` and must be launched from that
-directory. `inkling2` and `flashnext` are mutually exclusive (both bind `:8080`).
-`qwen27b` is a systemd user service; the other two are foreground processes.
+directory. **Every model serves on a DISTINCT port** — `qwen27b`:1234,
+`inkling2`:8080, `flashnext`:8081. This is deliberate: each agent harness points
+at one fixed port, so if the wrong model is loaded (or you forgot to switch), the
+harness gets a *connection-refused* error instead of silently talking to the
+wrong model. `qwen27b` is a systemd user service; the other two are foreground
+processes.
 
 ## Architecture
 
