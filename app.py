@@ -126,7 +126,9 @@ class ModelManager:
 
     def _log_path(self, model_id):
         """Per-model server log: ~/.model-switcher/<model>.log."""
-        return STATE_DIR / f"{model_id}.log"
+        p = STATE_DIR / f"{model_id}.log"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
 
     # -- stop / start --
     def stop(self, model_id):
