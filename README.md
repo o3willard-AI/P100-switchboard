@@ -1,0 +1,79 @@
+# Model Switcher
+
+A minimal Python web app to switch between the three local inference models on
+`infer-p100` (192.168.101.16, 2× Tesla P100 = 32GB VRAM) from a browser. One
+model runs at a time; this app stops the current one and starts the target.
+
+## Why
+
+The 3060 Strata box is being kept powered off to save electricity. The P100 box
+hosts three models — but only one fits in VRAM at a time. This app makes
+switching between them a one-click operation instead of a manual
+`systemctl stop` / `kill` / `bash run.sh` sequence.
+
+## The three models
+
+| ID | Model | Start | Stop | Port | Health | Load time |
+|---|---|---|---|---|---|---|
+| `qwen27b` | Qwen3.8-27B (Kmic fork, `--reasoning off`) | `systemctl --user start llama-server` | `systemctl --user stop llama-server` | 1234 | `/health` | ~60s |
+| `inkling2` | Inkling 2 Mini @ 256k | `bash engine-inkling2/run.sh /data/inkling2 256k` | kill its process group | 8080 | `/health` | ~30s |
+| `flashnext` | Flash-Next (UD-Q4_K_XL, 32G Coder) | `bash run.sh /data/flash-next` | kill its process group | 8080 | `/health` | ~5 min |
+
+Both `run.sh` scripts live in `~/Scream-P100` and must be launched from that
+directory. `inkling2` and `flashnext` are mutually exclusive (both bind `:8080`).
+`qwen27b` is a systemd user service; the other two are foreground processes.
+
+## Architecture
+
+- **Stack:** Python 3 + Flask + a single self-contained HTML page (no build step,
+  no JS framework, no Docker). Only new dependency is Flask.
+- **App port:** `0.0.0.0:9000` — LAN-trusted, no auth (matches the inference-box
+  convention; never expose it beyond the LAN).
+- **ModelManager** (core): `switch(target)` = stop current → wait for its port to
+  free → start target → poll `/health` until ready or timeout. `status()` reports
+  which model is up and healthy.
+- **Process handling (the important subtlety):** Inkling and Flash-Next are
+  launched with `setsid` (new session / own process group) so they survive the
+  app restarting; on stop, signal the whole process group (`killpg`), SIGTERM
+  first then SIGKILL after a short grace. Do NOT rely on `pkill -f` string
+  matching — kill the tracked process group. Qwen uses `systemctl --user`
+  start/stop (it is managed by systemd, not a child process).
+- **State store:** a JSON file (e.g. `~/.model-switcher/state.json`) recording
+  the current model, last switch time, and switch history.
+
+## API
+
+- `GET /api/status` → `{current, health, models: {<id>: {name, port, status}}}`
+- `POST /api/switch/<id>` → stops current, starts target, blocks until healthy or
+  times out; returns the resulting status.
+- `GET /` → the web UI.
+
+## Web UI
+
+Single page: three model cards (name, status badge, one-click switch button),
+current-model highlight, auto-poll `/api/status` every 5s, and a loading state
+during a switch (the Flash-Next load takes ~5 min — show "loading…" with the
+elapsed time, not a spinner that looks stuck).
+
+## Decomposition (implementation order)
+
+1. **Model registry** — a data structure holding each model's id, name, start
+   command, stop mechanism (`systemctl` vs `process-group`), port, health path,
+   and load timeout.
+2. **Process manager** — launch via `setsid`, stop via `killpg`, and a
+   health-poll loop with per-model timeout.
+3. **State store** — read/write the JSON state file.
+4. **Flask API** — `/api/status` and `/api/switch/<id>` wired to the manager.
+5. **Web UI** — the single HTML page with cards, status, and switch buttons.
+
+All five are one cohesive deliverable (~250 lines). The `[DONE]` gate: the app
+runs on `infer-p100`, lists all three models, switches between them, and the
+target model passes its own `/health` check after each switch.
+
+## Scope boundaries (do NOT build)
+
+- No auth, no multi-user, no Docker/K8s, no model download/management — the
+  models and their data directories already exist on the box.
+- No inference — this app only starts/stops the existing servers; it never loads
+  a model itself.
+- No GPU monitoring beyond "is the health endpoint responding."
