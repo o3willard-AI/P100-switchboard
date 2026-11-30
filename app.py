@@ -1,0 +1,268 @@
+"""Model Switcher — one-click inference model switching for infer-p100.
+
+Single self-contained Flask app (Python 3 + Flask only). Manages the three
+inference models on the box: only one runs at a time; switch() stops the
+current one, waits for its port to free, starts the target, and polls
+/health until ready or the model's timeout.
+
+Process handling (spec-critical subtlety):
+  * inkling2 / flashnext are launched with setsid (new session / own process
+    process group) so they survive the app restarting; stop = killpg of the tracked
+    process group (SIGTERM, then SIGKILL after a grace). NEVER string
+    matching (no pattern-search process killing anywhere).
+  * qwen27b is a systemd user service (systemctl --user start/stop), not a
+    child process.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import Flask, jsonify
+
+STATE_DIR = Path.home() / ".model-switcher"
+STATE_FILE = STATE_DIR / "state.json"
+
+# Model registry (copied from README / task spec, verbatim commands).
+MODELS = {
+    "qwen27b": {
+        "name": "Qwen3.8-27B",
+        "kind": "systemd",  # systemctl --user start/stop llama-server
+        "start": ["systemctl", "--user", "start", "llama-server"],
+        "stop": ["systemctl", "--user", "stop", "llama-server"],
+        "port": 1234,
+        "health_path": "/health",
+        "load_timeout_s": 180,
+    },
+    "inkling2": {
+        "name": "Inkling 2 Mini @ 256k",
+        "kind": "process-group",
+        "start": ["bash", "engine-inkling2/run.sh", "/data/inkling2", "256k"],
+        "cwd": str(Path.home() / "Scream-P100"),
+        "port": 8080,
+        "health_path": "/health",
+        "load_timeout_s": 120,
+    },
+    "flashnext": {
+        "name": "Flash-Next (UD-Q4_K_XL)",
+        "kind": "process-group",
+        "start": ["bash", "run.sh", "/data/flash-next"],
+        "cwd": str(Path.home() / "Scream-P100"),
+        "port": 8080,
+        "health_path": "/health",
+        "load_timeout_s": 360,
+    },
+}
+
+
+class StateStore:
+    """JSON state file: current model, last switch time, switch history."""
+
+    def __init__(self, path=STATE_FILE):
+        self.path = Path(path)
+
+    def load(self):
+        if self.path.exists():
+            return json.loads(self.path.read_text())
+        return {"current": None, "last_switch": None, "history": []}
+
+    def save(self, state):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(state, indent=2))
+
+
+class ModelManager:
+    """Stop-current -> wait-for-port-free -> start-target -> poll-health."""
+
+    def __init__(self, store=None, health_check_fn=None,
+                 wait_port_free_fn=None, poll_interval=2):
+        self.store = store or StateStore()
+        self.health_check_fn = health_check_fn or self._http_health
+        self.wait_port_free_fn = wait_port_free_fn or self._wait_for_port_free
+        self.poll_interval = poll_interval
+        # pid -> subprocess.Popen, for process-group models (tracked PID/pgid,
+        # never string matching).
+        self._procs = {}
+        self._last_error = None
+
+    # -- health / port helpers (seams, mocked in tests) --
+    def _http_health(self, port, path):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    def _port_free(self, port):
+        return not self.health_check_fn(port, "/health") if False else self._raw_port_free(port)
+
+    def _raw_port_free(self, port):
+        import socket
+        s = socket.socket()
+        s.settimeout(1)
+        try:
+            return s.connect_ex(("127.0.0.1", port)) != 0
+        finally:
+            s.close()
+
+    def _wait_for_port_free(self, port, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._raw_port_free(port):
+                return True
+            time.sleep(self.poll_interval)
+        return self._raw_port_free(port)
+
+    def _wait_healthy(self, spec, timeout):
+        """Poll /health until ready or timeout. Returns True when healthy."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.health_check_fn(spec["port"], spec["health_path"]):
+                return True
+            time.sleep(self.poll_interval)
+        return self.health_check_fn(spec["port"], spec["health_path"])
+
+    # -- stop / start --
+    def stop(self, model_id):
+        """Stop a running model. Returns True if stopped (or not running)."""
+        spec = MODELS[model_id]
+        if spec["kind"] == "systemd":
+            result = subprocess.run(spec["stop"], capture_output=True, text=True)
+            return result.returncode == 0
+        proc = self._procs.pop(model_id, None)
+        if proc is None:
+            return True  # not launched by us / already stopped
+        # Signal the WHOLE tracked process group (setsid => pgid == pid).
+        for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(os.getpgid(proc.pid), sig)
+            except (ProcessLookupError, PermissionError):
+                return True
+            try:
+                proc.wait(timeout=grace)
+                return True
+            except subprocess.TimeoutExpired:
+                continue
+        return True
+
+    def start(self, model_id):
+        """Start a model. For process-group models: setsid + script."""
+        spec = MODELS[model_id]
+        if spec["kind"] == "systemd":
+            result = subprocess.run(spec["start"], capture_output=True, text=True)
+            return result.returncode == 0
+        proc = subprocess.Popen(
+            spec["start"],
+            cwd=spec.get("cwd"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,  # setsid: own session/process group
+        )
+        self._procs[model_id] = proc
+        return True
+
+    def switch(self, target):
+        """Stop current -> wait port free -> start target -> poll health."""
+        if target not in MODELS:
+            return {"error": f"unknown model: {target}", "success": False}
+        state = self.store.load()
+        current = state.get("current")
+        if current == target:
+            return {"success": True, "current": current, "already": True}
+
+        # Stop current; wait for its port to actually free (handles the
+        # shared :8080 case: inkling2/flashnext are mutually exclusive).
+        if current and current in MODELS:
+            _ = self.stop(current)
+            _ = self.wait_port_free_fn(MODELS[current]["port"])
+
+        ok = self.start(target)
+        spec = MODELS[target]
+        if not ok or not self._wait_healthy(spec, spec["load_timeout_s"]):
+            self._last_error = f"{target} did not become healthy in time"
+            state.update({"current": None, "last_switch": None})
+            self.store.save(state)
+            return {"success": False, "current": None, "error": self._last_error}
+
+        now = datetime.now(timezone.utc).isoformat()
+        state["current"] = target
+        state["last_switch"] = now
+        state["history"].append({"model": target, "at": now})
+        self.store.save(state)
+        return {"success": True, "current": target}
+
+    def status(self):
+        """{current, health, models: {id: {name, port, status}}}."""
+        state = self.store.load()
+        current = state.get("current")
+        models = {}
+        for mid, spec in MODELS.items():
+            healthy = self.health_check_fn(spec["port"], spec["health_path"])
+            if mid == current:
+                st = "running" if healthy else "loading"
+            elif healthy:
+                st = "running"  # another model happens to answer its port
+            else:
+                st = "stopped"
+            models[mid] = {"name": spec["name"], "port": spec["port"], "status": st}
+        health = None
+        if current:
+            health = "healthy" if self.health_check_fn(
+                MODELS[current]["port"], MODELS[current]["health_path"]) else "loading"
+        return {"current": current, "health": health, "models": models}
+
+
+app = Flask(__name__)
+manager = ModelManager()
+
+
+@app.get("/api/status")
+def api_status():
+    return jsonify(manager.status())
+
+
+@app.post("/api/switch/<model_id>")
+def api_switch(model_id):
+    return jsonify(manager.switch(model_id))
+
+
+@app.get("/")
+def index():
+    return INDEX_HTML
+
+
+INDEX_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Model Switcher</title>
+<style>body{font-family:sans-serif;max-width:900px;margin:2em auto}
+.card{border:1px solid #ccc;border-radius:8px;padding:1em;margin:.5em 0}
+.current{border-color:green;background:#e8f5e9}
+.badge{float:right;padding:.2em .6em;border-radius:4px;background:#eee}
+button{padding:.4em 1.2em} #msg{margin-top:1em}</style></head>
+<body><h1>Model Switcher (infer-p100)</h1><div id="cards"></div><div id="msg"></div>
+<script>
+let switchStart=null, timer=null;
+async function poll(){
+  const r=await fetch('/api/status'); const s=await r.json();
+  document.getElementById('cards').innerHTML=Object.entries(s.models).map(([id,m])=>{
+    const btn=id===s.current?'':`<button onclick="sw('${id}')">Switch to ${m.name}</button>`;
+    return `<div class="card ${id===s.current?'current':''}">
+      <b>${m.name}</b> <span class="badge">${m.status}</span>
+      <div>${id} &middot; port ${m.port}</div>${btn}</div>`;}).join('');
+  if(switchStart){const e=Math.floor((Date.now()-switchStart)/1000);
+    document.getElementById('msg').textContent='loading… '+Math.floor(e/60)+'m '+(e%60)+'s';}
+}
+async function sw(id){switchStart=Date.now();
+  const r=await fetch('/api/switch/'+id,{method:'POST'}); const s=await r.json();
+  document.getElementById('msg').textContent=s.success?'Switched to '+s.current:s.error;
+  switchStart=null; poll();}
+poll(); setInterval(poll,5000);
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=9000)
