@@ -51,9 +51,9 @@ MODELS = {
     "flashnext": {
         "name": "Flash-Next (UD-Q4_K_XL)",
         "kind": "process-group",
-        "start": ["bash", "run.sh", "/data/flash-next"],
+        "start": ["bash", "run.sh", "/data/flash-next", "--port", "8081"],
         "cwd": str(Path.home() / "Scream-P100"),
-        "port": 8080,
+        "port": 8081,
         "health_path": "/health",
         "load_timeout_s": 360,
     },
@@ -98,9 +98,6 @@ class ModelManager:
         except Exception:
             return False
 
-    def _port_free(self, port):
-        return not self.health_check_fn(port, "/health") if False else self._raw_port_free(port)
-
     def _raw_port_free(self, port):
         import socket
         s = socket.socket()
@@ -126,6 +123,10 @@ class ModelManager:
                 return True
             time.sleep(self.poll_interval)
         return self.health_check_fn(spec["port"], spec["health_path"])
+
+    def _log_path(self, model_id):
+        """Per-model server log: ~/.model-switcher/<model>.log."""
+        return STATE_DIR / f"{model_id}.log"
 
     # -- stop / start --
     def stop(self, model_id):
@@ -159,8 +160,8 @@ class ModelManager:
         proc = subprocess.Popen(
             spec["start"],
             cwd=spec.get("cwd"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=open(self._log_path(model_id), "ab"),
+            stderr=subprocess.STDOUT,
             start_new_session=True,  # setsid: own session/process group
         )
         self._procs[model_id] = proc
@@ -175,11 +176,18 @@ class ModelManager:
         if current == target:
             return {"success": True, "current": current, "already": True}
 
-        # Stop current; wait for its port to actually free (handles the
-        # shared :8080 case: inkling2/flashnext are mutually exclusive).
+        # Stop current; wait for the previous model's port to actually
+        # free before starting the target (protects against a crashed
+        # server or a restart orphan still holding the port).
         if current and current in MODELS:
             _ = self.stop(current)
-            _ = self.wait_port_free_fn(MODELS[current]["port"])
+            if not self.wait_port_free_fn(MODELS[current]["port"]):
+                self._last_error = (
+                    f"could not free port {MODELS[current]['port']} "
+                    f"({current} still listening — try restarting the app "
+                    f"or stopping {current} manually)"
+                )
+                return {"success": False, "current": current, "error": self._last_error}
 
         ok = self.start(target)
         spec = MODELS[target]
@@ -202,12 +210,13 @@ class ModelManager:
         current = state.get("current")
         models = {}
         for mid, spec in MODELS.items():
-            healthy = self.health_check_fn(spec["port"], spec["health_path"])
             if mid == current:
+                healthy = self.health_check_fn(spec["port"], spec["health_path"])
                 st = "running" if healthy else "loading"
-            elif healthy:
-                st = "running"  # another model happens to answer its port
             else:
+                # Distinct ports now (1234/8080/8081): a non-current model
+                # can only be "stopped" — only the current model may
+                # report running/loading.
                 st = "stopped"
             models[mid] = {"name": spec["name"], "port": spec["port"], "status": st}
         health = None

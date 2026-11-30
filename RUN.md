@@ -25,10 +25,23 @@ LAN-trusted, no auth — never expose port 9000 beyond the LAN.
 | POST | `/api/switch/<id>` | Stop current, start `<id>`, block until healthy or timeout; returns resulting status |
 
 Model ids: `qwen27b` (systemd `llama-server`, :1234), `inkling2`
-(process group, :8080), `flashnext` (process group, :8080).
-`inkling2` and `flashnext` share :8080 — the switcher stops one before
-starting the other. Load times: ~60s (qwen27b), ~30s (inkling2),
-~5 min (flashnext); the UI shows elapsed time during a switch.
+(process group, :8080), `flashnext` (process group, :8081).
+Each model has a DISTINCT port on purpose: an agent harness pointed
+at the wrong (not-currently-running) model gets connection-refused
+instead of talking to a different model. Load times: ~60s (qwen27b),
+~30s (inkling2), ~5 min (flashnext); the UI shows elapsed time during
+a switch.
+
+Per-model server logs are tee'd to
+`~/.model-switcher/<model>.log` (stdout+stderr) so a failed `run.sh`
+has a visible reason.
+
+Restart note: process-group tracking is in-memory only — after the
+app restarts it cannot stop a model it did not launch. If the previous
+model's port is still occupied, `POST /api/switch/<id>` now returns a
+clear `could not free port N` error instead of attempting to bind an
+occupied port; stop the orphan manually (or restart the app after
+stopping it) and retry.
 
 ## State
 

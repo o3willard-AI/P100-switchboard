@@ -11,6 +11,7 @@ Covers the [DONE]-gate behaviors without a live GPU box:
 
 import os
 import signal
+import subprocess
 import sys
 import unittest
 from unittest.mock import MagicMock, call, patch
@@ -41,19 +42,17 @@ class TestSwitchOrdering(unittest.TestCase):
 
     def test_stop_current_before_start_target(self):
         calls = []
-        real_stop, real_start = self.manager.stop, self.manager.start
 
-        def stop_recorder(model_id):
+        def fake_stop(model_id):
             calls.append(("stop", model_id))
-            return real_stop(model_id)
+            return True
 
-        def start_recorder(model_id):
+        def fake_start(model_id):
             calls.append(("start", model_id))
-            return real_start(model_id)
+            return True
 
-        with patch.object(self.manager, "stop", side_effect=stop_recorder), \
-             patch.object(self.manager, "start", side_effect=start_recorder):
-            self.manager._procs["inkling2"] = FakeProc()
+        with patch.object(self.manager, "stop", side_effect=fake_stop), \
+             patch.object(self.manager, "start", side_effect=fake_start):
             result = self.manager.switch("flashnext")
         self.assertTrue(result["success"])
         self.assertLess(calls.index(("stop", "inkling2")), calls.index(("start", "flashnext")))
@@ -63,13 +62,16 @@ class TestSwitchOrdering(unittest.TestCase):
             {**state, "current": "flashnext", "last_switch": unittest.mock.ANY}
         )
 
-    def test_shared_port_8080_waited_after_stop(self):
-        with patch.object(self.manager, "stop", wraps=self.manager.stop), \
-             patch.object(self.manager, "start", wraps=self.manager.start):
+    def test_previous_port_waited_free_after_stop(self):
+        with patch.object(self.manager, "stop", return_value=True), \
+             patch("app.subprocess.Popen", return_value=FakeProc()) as mock_popen, \
+             patch("builtins.open"):
             self.manager.switch("flashnext")
-        # inkling2 binds :8080; the manager must wait for :8080 to free
-        # before starting flashnext (which also binds :8080).
+        # The previous model's port (8080 for inkling2) must be waited
+        # free before starting the target (now on its own port 8081).
         self.manager.wait_port_free_fn.assert_called_once_with(8080)
+        # And Popen was used (start ran), without spawning anything real.
+        mock_popen.assert_called_once()
 
     def test_health_poll_timeout_reports_failure(self):
         calls = []
@@ -79,8 +81,9 @@ class TestSwitchOrdering(unittest.TestCase):
             return False
 
         self.manager.health_check_fn = health
-        with patch.object(self.manager, "stop", wraps=self.manager.stop), \
-             patch.object(self.manager, "start", wraps=self.manager.start), \
+        with patch.object(self.manager, "stop", return_value=True), \
+             patch("app.subprocess.Popen", return_value=FakeProc()), \
+             patch("builtins.open"), \
              patch.object(self.manager, "_wait_healthy", return_value=False) as mock_wait:
             result = self.manager.switch("flashnext")
         mock_wait.assert_called_once()
@@ -128,15 +131,17 @@ class TestSwitchOrdering(unittest.TestCase):
         self.assertIn("start_new_session=True", src)
 
     def test_process_group_start_uses_setsid(self):
-        with patch("app.subprocess.Popen", return_value=FakeProc()) as mock_popen:
+        with patch("app.subprocess.Popen", return_value=FakeProc()) as mock_popen, \
+             patch("builtins.open"):
             self.assertTrue(self.manager.start("inkling2"))
         kwargs = mock_popen.call_args[1]
         self.assertTrue(kwargs.get("start_new_session"))
+        self.assertEqual(kwargs.get("stderr"), subprocess.STDOUT)
         mock_popen.assert_called_once_with(
             MODELS["inkling2"]["start"],
             cwd=MODELS["inkling2"]["cwd"],
             stdout=unittest.mock.ANY,
-            stderr=unittest.mock.ANY,
+            stderr=subprocess.STDOUT,
             start_new_session=True,
         )
 
