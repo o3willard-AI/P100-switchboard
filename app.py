@@ -40,6 +40,7 @@ MODELS = {
         "health_path": "/health",
         "load_timeout_s": 180,
         "ctx": "128k",
+        "model": "Qwen3.8-27B",
     },
     "inkling2": {
         "name": "Inkling 2 Mini",
@@ -50,6 +51,7 @@ MODELS = {
         "health_path": "/health",
         "load_timeout_s": 120,
         "ctx": "256k",
+        "model": "inkling2-mini",
     },
     "flashnext": {
         "name": "Flash-Next (UD-Q4_K_XL)",
@@ -60,6 +62,7 @@ MODELS = {
         "health_path": "/health",
         "load_timeout_s": 360,
         "ctx": "512k",
+        "model": "qwen3.8-flash-next-ud-q4_k_xl",
     },
 }
 
@@ -250,7 +253,8 @@ class ModelManager:
                 # model can only be "stopped".
                 st = "stopped"
             models[mid] = {
-                "name": spec["name"], "port": spec["port"], "ctx": spec["ctx"], "status": st,
+                "name": spec["name"], "port": spec["port"], "ctx": spec["ctx"],
+                "model": spec["model"], "status": st,
             }
         # Top-level health reuses the per-model value computed above
         # (no second probe of the current port).
@@ -297,7 +301,7 @@ async function poll(){
     const btn=busy?'':`<button onclick="sw('${id}')">Switch to ${m.name}</button>`;
     return `<div class="card ${id===s.current?'current':''}">
       <b>${m.name} @ ${m.ctx}</b> <span class="badge">${m.status}</span>
-      <div>${id} &middot; port ${m.port}</div>${btn}</div>`;}).join('');
+      <div>${id} &middot; port ${m.port} &middot; model ${m.model}</div>${btn}</div>`;}).join('');
   if(switchStart){const e=Math.floor((Date.now()-switchStart)/1000);
     document.getElementById('msg').textContent='switching… '+Math.floor(e/60)+'m '+(e%60)+'s';}
 }
