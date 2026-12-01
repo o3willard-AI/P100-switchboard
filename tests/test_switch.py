@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import MagicMock, call, patch
 
@@ -104,9 +105,11 @@ class TestSwitchOrdering(unittest.TestCase):
         mock_wait.assert_called_once()
         self.assertFalse(result["success"])
         self.assertIn("error", result)
-        self.store.save.assert_called()
-        saved = self.store.save.call_args[0][0]
-        self.assertIsNone(saved["current"])
+        # Consistent failure rule: no state mutation on either failure
+        # path, and the occupancy flag is always cleared.
+        self.store.save.assert_not_called()
+        self.assertEqual(result["current"], "inkling2")
+        self.assertIsNone(self.manager._switching)
 
     def test_unknown_model_rejected(self):
         with patch.object(self.manager, "stop") as mock_stop:
@@ -188,6 +191,98 @@ class TestSwitchOrdering(unittest.TestCase):
                 ["systemctl", "--user", "stop", "llama-server"],
                 capture_output=True, text=True,
             )
+
+
+class TestSwitchingStatesAndGuard(unittest.TestCase):
+    """MSW-04: Switching In/Out states + occupancy guard + flag cleanup."""
+
+    def setUp(self):
+        self.store = MagicMock()
+        self.store.load.return_value = {
+            "current": "inkling2", "last_switch": None, "history": [],
+        }
+        self.manager = ModelManager(
+            store=self.store,
+            health_check_fn=MagicMock(return_value=True),
+            wait_port_free_fn=MagicMock(return_value=True),
+            poll_interval=0,
+        )
+
+    def test_switching_states_during_switch(self):
+        # from-model ("Switching Out" even though it is also current),
+        # to-model ("Switching In"), third ("stopped").
+        with self.manager._lock:
+            self.manager._switching = {"from": "inkling2", "to": "flashnext"}
+        status = self.manager.status()
+        self.assertEqual(status["models"]["inkling2"]["status"], "Switching Out")
+        self.assertEqual(status["models"]["flashnext"]["status"], "Switching In")
+        self.assertEqual(status["models"]["qwen27b"]["status"], "stopped")
+
+    def test_port_free_failure_clears_switching_flag(self):
+        manager = ModelManager(
+            store=self.store,
+            health_check_fn=MagicMock(return_value=True),
+            wait_port_free_fn=MagicMock(return_value=False),  # port never frees
+            poll_interval=0,
+        )
+        with patch.object(manager, "stop", return_value=True):
+            result = manager.switch("flashnext")
+        self.assertFalse(result["success"])
+        self.assertIn("could not free port", result["error"])
+        self.assertIsNone(manager._switching)
+        # Consistent rule: current preserved, no state write
+        self.assertEqual(result["current"], "inkling2")
+
+    def test_flag_cleared_when_exception_escapes_try(self):
+        manager = ModelManager(
+            store=self.store,
+            health_check_fn=MagicMock(return_value=True),
+            wait_port_free_fn=MagicMock(return_value=True),
+            poll_interval=0,
+        )
+        with patch.object(manager, "stop", return_value=True), \
+             patch("app.subprocess.Popen", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                manager.switch("flashnext")
+        self.assertIsNone(manager._switching)
+
+    def test_second_switch_rejected_while_first_in_flight(self):
+        release = threading.Event()
+        entered = threading.Event()
+
+        def blocking_wait_healthy(spec, timeout):
+            entered.set()
+            release.wait(timeout=5)
+            return True
+
+        manager = ModelManager(
+            store=self.store,
+            health_check_fn=MagicMock(return_value=True),
+            wait_port_free_fn=MagicMock(return_value=True),
+            poll_interval=0,
+        )
+        manager._wait_healthy = blocking_wait_healthy
+
+        with patch.object(manager, "stop", return_value=True), \
+             patch("app.subprocess.Popen", return_value=FakeProc()), \
+             patch("builtins.open"):
+            thread = threading.Thread(
+                target=lambda: manager.switch("flashnext"), daemon=True,
+            )
+            thread.start()
+            self.assertTrue(entered.wait(timeout=5))
+
+            # Second switch while first is blocked in _wait_healthy
+            second = manager.switch("qwen27b")
+            self.assertFalse(second["success"])
+            self.assertEqual(second["error"], "switch already in progress")
+
+            release.set()
+            thread.join(timeout=5)
+
+        # stop/start were called only by the first switch (rejected one
+        # must not have touched them — its guard fires before both).
+        self.assertIsNone(manager._switching)
 
 
 if __name__ == "__main__":
