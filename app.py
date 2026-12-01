@@ -76,8 +76,12 @@ class StateStore:
         return {"current": None, "last_switch": None, "history": []}
 
     def save(self, state):
+        # Atomic: write a temp file in the same directory, then rename,
+        # so a concurrent /api/status read never parses a torn file.
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(state, indent=2))
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2))
+        os.replace(tmp, self.path)
 
 
 class ModelManager:
@@ -92,7 +96,6 @@ class ModelManager:
         # pid -> subprocess.Popen, for process-group models (tracked PID/pgid,
         # never string matching).
         self._procs = {}
-        self._last_error = None
         # In-progress switch: {"from": id, "to": id} or None. Guarded by _lock.
         self._switching = None
         self._lock = threading.Lock()
@@ -186,6 +189,9 @@ class ModelManager:
             return {"success": True, "current": current, "already": True}
 
         with self._lock:
+            if self._switching is not None:
+                return {"success": False, "current": current,
+                        "error": "switch already in progress"}
             self._switching = {"from": current, "to": target}
         try:
             # Stop EVERY other model, not just the tracked current: a model can be
@@ -197,20 +203,22 @@ class ModelManager:
                     continue
                 _ = self.stop(mid)
                 if not self.wait_port_free_fn(spec["port"]):
-                    self._last_error = (
+                    # Consistent rule: both failure paths report before
+                    # any state mutation, so `current` stays as it was.
+                    error = (
                         f"could not free port {spec['port']} "
                         f"({mid} still listening — try restarting the app "
                         f"or stopping {mid} manually)"
                     )
-                    return {"success": False, "current": current, "error": self._last_error}
+                    return {"success": False, "current": current, "error": error}
 
             ok = self.start(target)
             spec = MODELS[target]
             if not ok or not self._wait_healthy(spec, spec["load_timeout_s"]):
-                self._last_error = f"{target} did not become healthy in time"
-                state.update({"current": None, "last_switch": None})
-                self.store.save(state)
-                return {"success": False, "current": None, "error": self._last_error}
+                # Consistent rule (same as above): report without
+                # mutating `current` — the caller can retry or inspect.
+                error = f"{target} did not become healthy in time"
+                return {"success": False, "current": current, "error": error}
 
             now = datetime.now(timezone.utc).isoformat()
             state["current"] = target
@@ -244,10 +252,11 @@ class ModelManager:
             models[mid] = {
                 "name": spec["name"], "port": spec["port"], "ctx": spec["ctx"], "status": st,
             }
+        # Top-level health reuses the per-model value computed above
+        # (no second probe of the current port).
         health = None
         if current:
-            health = "healthy" if self.health_check_fn(
-                MODELS[current]["port"], MODELS[current]["health_path"]) else "loading"
+            health = "healthy" if models[current]["status"] == "running" else "loading"
         return {"current": current, "health": health, "switching": switching, "models": models}
 
 
@@ -279,10 +288,10 @@ INDEX_HTML = """<!doctype html>
 button{padding:.4em 1.2em} #msg{margin-top:1em}</style></head>
 <body><h1>Model Switcher (infer-p100)</h1><div id="cards"></div><div id="msg"></div>
 <script>
-let switchStart=null, timer=null;
+let switchStart=null;
 async function poll(){
   const r=await fetch('/api/status'); const s=await r.json();
-  const switching=!!s.switching;
+  const switching=!!s.switching || switchStart!==null;
   document.getElementById('cards').innerHTML=Object.entries(s.models).map(([id,m])=>{
     const busy=switching || id===s.current;
     const btn=busy?'':`<button onclick="sw('${id}')">Switch to ${m.name}</button>`;
@@ -292,10 +301,18 @@ async function poll(){
   if(switchStart){const e=Math.floor((Date.now()-switchStart)/1000);
     document.getElementById('msg').textContent='switching… '+Math.floor(e/60)+'m '+(e%60)+'s';}
 }
-async function sw(id){switchStart=Date.now();
-  const r=await fetch('/api/switch/'+id,{method:'POST'}); const s=await r.json();
-  document.getElementById('msg').textContent=s.success?'Switched to '+s.current:s.error;
-  switchStart=null; poll();}
+async function sw(id){
+  if(switchStart!==null) return;  // busy: ignore double-clicks immediately
+  switchStart=Date.now(); poll(); // disable buttons immediately, not at next poll
+  try{
+    const r=await fetch('/api/switch/'+id,{method:'POST'}); const s=await r.json();
+    document.getElementById('msg').textContent=s.success?'Switched to '+s.current:s.error;
+  }catch(e){
+    document.getElementById('msg').textContent='Switch request failed: '+e;
+  }finally{
+    switchStart=null; poll();
+  }
+}
 poll(); setInterval(poll,5000);
 </script></body></html>"""
 
