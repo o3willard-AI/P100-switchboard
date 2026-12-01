@@ -91,11 +91,13 @@ class ModelManager:
     """Stop-current -> wait-for-port-free -> start-target -> poll-health."""
 
     def __init__(self, store=None, health_check_fn=None,
-                 wait_port_free_fn=None, poll_interval=2):
+                 wait_port_free_fn=None, poll_interval=2,
+                 wait_vram_idle_fn=None):
         self.store = store or StateStore()
         self.health_check_fn = health_check_fn or self._http_health
         self.wait_port_free_fn = wait_port_free_fn or self._wait_for_port_free
         self.poll_interval = poll_interval
+        self.wait_vram_idle_fn = wait_vram_idle_fn or self._wait_vram_idle
         # pid -> subprocess.Popen, for process-group models (tracked PID/pgid,
         # never string matching).
         self._procs = {}
@@ -136,6 +138,43 @@ class ModelManager:
                 return True
             time.sleep(self.poll_interval)
         return self.health_check_fn(spec["port"], spec["health_path"])
+
+    def _wait_vram_idle(self, timeout=180, threshold_mib=512):
+        """Wait until every GPU reports memory.used < threshold_mib.
+
+        The Strata engine closes its listening port before it finishes
+        releasing VRAM, so waiting for the port alone is not enough —
+        the target model would OOM on a still-tearing-down CUDA
+        context. Poll nvidia-smi until all GPUs are idle, or timeout.
+
+        Missing nvidia-smi / non-zero exit / unparseable output ->
+        True (no GPU info means nothing to wait for; never fail a
+        switch over a probe problem).
+        """
+        deadline = time.time() + timeout
+        while True:
+            try:
+                result = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=memory.used",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return True
+            if result.returncode != 0:
+                return True
+            try:
+                used = [int(line.strip()) for line in result.stdout.splitlines()
+                        if line.strip()]
+            except ValueError:
+                return True
+            if not used:
+                return True
+            if all(u < threshold_mib for u in used):
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(self.poll_interval)
 
     def _log_path(self, model_id):
         """Per-model server log: ~/.model-switcher/<model>.log."""
@@ -214,6 +253,13 @@ class ModelManager:
                         f"or stopping {mid} manually)"
                     )
                     return {"success": False, "current": current, "error": error}
+
+            # Port-free is not enough: Strata closes its port before it
+            # finishes releasing VRAM, so wait until the GPUs are idle
+            # before loading the target (CUDA-context teardown lag).
+            if not self.wait_vram_idle_fn():
+                return {"success": False, "current": current,
+                        "error": "VRAM did not free in time — a previous model is still tearing down"}
 
             ok = self.start(target)
             spec = MODELS[target]

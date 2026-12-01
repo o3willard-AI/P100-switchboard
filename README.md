@@ -89,8 +89,13 @@ Qwen auto-start vs. restore-ordering question is decided.
 - **App port:** `0.0.0.0:9000` — LAN-trusted, no auth (matches the inference-box
   convention; never expose it beyond the LAN).
 - **ModelManager** (core): `switch(target)` = stop current → wait for its port to
-  free → start target → poll `/health` until ready or timeout. `status()` reports
-  which model is up and healthy.
+  free → **wait for GPU VRAM to fall below the idle threshold** → start target →
+  poll `/health` until ready or timeout. `status()` reports which model is up and healthy.
+  The VRAM wait exists because the Strata engine closes its listening port
+  *before* it finishes releasing VRAM; starting the target on a freed port
+  alone would OOM on the still-tearing-down CUDA context. VRAM idle = every
+  GPU's `memory.used` (via `nvidia-smi`) below 512 MiB (configurable). If
+  `nvidia-smi` is missing or errors, the wait is skipped (fail-open).
 - **Process handling (the important subtlety):** Inkling and Flash-Next are
   launched with `setsid` (new session / own process group) so they survive the
   app restarting; on stop, signal the whole process group (`killpg`), SIGTERM
