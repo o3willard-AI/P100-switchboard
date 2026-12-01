@@ -123,6 +123,17 @@ class TestSwitchOrdering(unittest.TestCase):
         mock_stop.assert_not_called()
         mock_start.assert_not_called()
 
+    def test_status_reports_ctx_and_switching(self):
+        # status() must expose each model's context window + a switching field,
+        # and switching must be None when idle (switch() clears it in finally).
+        s = self.manager.status()
+        self.assertIsNone(s["switching"])
+        for mid in MODELS:
+            self.assertEqual(s["models"][mid]["ctx"], MODELS[mid]["ctx"])
+        self.assertEqual(s["models"]["qwen27b"]["ctx"], "128k")
+        self.assertEqual(s["models"]["inkling2"]["ctx"], "256k")
+        self.assertEqual(s["models"]["flashnext"]["ctx"], "512k")
+
     def test_stop_uses_killpg_never_pkill(self):
         self.manager._procs["inkling2"] = FakeProc(pid=4242)
         with patch("app.subprocess.run") as mock_run, \

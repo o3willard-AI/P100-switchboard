@@ -18,6 +18,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -38,15 +39,17 @@ MODELS = {
         "port": 1234,
         "health_path": "/health",
         "load_timeout_s": 180,
+        "ctx": "128k",
     },
     "inkling2": {
-        "name": "Inkling 2 Mini @ 256k",
+        "name": "Inkling 2 Mini",
         "kind": "process-group",
         "start": ["bash", "engine-inkling2/run.sh", "/data/inkling2", "256k"],
         "cwd": str(Path.home() / "Scream-P100"),
         "port": 8080,
         "health_path": "/health",
         "load_timeout_s": 120,
+        "ctx": "256k",
     },
     "flashnext": {
         "name": "Flash-Next (UD-Q4_K_XL)",
@@ -56,6 +59,7 @@ MODELS = {
         "port": 8081,
         "health_path": "/health",
         "load_timeout_s": 360,
+        "ctx": "512k",
     },
 }
 
@@ -89,6 +93,9 @@ class ModelManager:
         # never string matching).
         self._procs = {}
         self._last_error = None
+        # In-progress switch: {"from": id, "to": id} or None. Guarded by _lock.
+        self._switching = None
+        self._lock = threading.Lock()
 
     # -- health / port helpers (seams, mocked in tests) --
     def _http_health(self, port, path):
@@ -178,57 +185,70 @@ class ModelManager:
         if current == target:
             return {"success": True, "current": current, "already": True}
 
-        # Stop EVERY other model, not just the tracked current: a model can be
-        # running without being tracked (qwen27b auto-starts via systemd on
-        # reboot, or one was started by hand), and a leftover would hold VRAM and
-        # make the target OOM.
-        for mid, spec in MODELS.items():
-            if mid == target:
-                continue
-            _ = self.stop(mid)
-            if not self.wait_port_free_fn(spec["port"]):
-                self._last_error = (
-                    f"could not free port {spec['port']} "
-                    f"({mid} still listening — try restarting the app "
-                    f"or stopping {mid} manually)"
-                )
-                return {"success": False, "current": current, "error": self._last_error}
+        with self._lock:
+            self._switching = {"from": current, "to": target}
+        try:
+            # Stop EVERY other model, not just the tracked current: a model can be
+            # running without being tracked (qwen27b auto-starts via systemd on
+            # reboot, or one was started by hand), and a leftover would hold VRAM and
+            # make the target OOM.
+            for mid, spec in MODELS.items():
+                if mid == target:
+                    continue
+                _ = self.stop(mid)
+                if not self.wait_port_free_fn(spec["port"]):
+                    self._last_error = (
+                        f"could not free port {spec['port']} "
+                        f"({mid} still listening — try restarting the app "
+                        f"or stopping {mid} manually)"
+                    )
+                    return {"success": False, "current": current, "error": self._last_error}
 
-        ok = self.start(target)
-        spec = MODELS[target]
-        if not ok or not self._wait_healthy(spec, spec["load_timeout_s"]):
-            self._last_error = f"{target} did not become healthy in time"
-            state.update({"current": None, "last_switch": None})
+            ok = self.start(target)
+            spec = MODELS[target]
+            if not ok or not self._wait_healthy(spec, spec["load_timeout_s"]):
+                self._last_error = f"{target} did not become healthy in time"
+                state.update({"current": None, "last_switch": None})
+                self.store.save(state)
+                return {"success": False, "current": None, "error": self._last_error}
+
+            now = datetime.now(timezone.utc).isoformat()
+            state["current"] = target
+            state["last_switch"] = now
+            state["history"].append({"model": target, "at": now})
             self.store.save(state)
-            return {"success": False, "current": None, "error": self._last_error}
-
-        now = datetime.now(timezone.utc).isoformat()
-        state["current"] = target
-        state["last_switch"] = now
-        state["history"].append({"model": target, "at": now})
-        self.store.save(state)
-        return {"success": True, "current": target}
+            return {"success": True, "current": target}
+        finally:
+            with self._lock:
+                self._switching = None
 
     def status(self):
-        """{current, health, models: {id: {name, port, status}}}."""
+        """{current, health, switching, models: {id: {name, port, ctx, status}}}."""
         state = self.store.load()
         current = state.get("current")
+        with self._lock:
+            switching = self._switching
         models = {}
         for mid, spec in MODELS.items():
-            if mid == current:
+            if switching and switching["from"] == mid:
+                st = "Switching Out"
+            elif switching and switching["to"] == mid:
+                st = "Switching In"
+            elif mid == current:
                 healthy = self.health_check_fn(spec["port"], spec["health_path"])
                 st = "running" if healthy else "loading"
             else:
-                # Distinct ports now (1234/8080/8081): a non-current model
-                # can only be "stopped" — only the current model may
-                # report running/loading.
+                # Distinct ports (1234/8080/8081): a non-current, non-switching
+                # model can only be "stopped".
                 st = "stopped"
-            models[mid] = {"name": spec["name"], "port": spec["port"], "status": st}
+            models[mid] = {
+                "name": spec["name"], "port": spec["port"], "ctx": spec["ctx"], "status": st,
+            }
         health = None
         if current:
             health = "healthy" if self.health_check_fn(
                 MODELS[current]["port"], MODELS[current]["health_path"]) else "loading"
-        return {"current": current, "health": health, "models": models}
+        return {"current": current, "health": health, "switching": switching, "models": models}
 
 
 app = Flask(__name__)
@@ -262,13 +282,15 @@ button{padding:.4em 1.2em} #msg{margin-top:1em}</style></head>
 let switchStart=null, timer=null;
 async function poll(){
   const r=await fetch('/api/status'); const s=await r.json();
+  const switching=!!s.switching;
   document.getElementById('cards').innerHTML=Object.entries(s.models).map(([id,m])=>{
-    const btn=id===s.current?'':`<button onclick="sw('${id}')">Switch to ${m.name}</button>`;
+    const busy=switching || id===s.current;
+    const btn=busy?'':`<button onclick="sw('${id}')">Switch to ${m.name}</button>`;
     return `<div class="card ${id===s.current?'current':''}">
-      <b>${m.name}</b> <span class="badge">${m.status}</span>
+      <b>${m.name} @ ${m.ctx}</b> <span class="badge">${m.status}</span>
       <div>${id} &middot; port ${m.port}</div>${btn}</div>`;}).join('');
   if(switchStart){const e=Math.floor((Date.now()-switchStart)/1000);
-    document.getElementById('msg').textContent='loading… '+Math.floor(e/60)+'m '+(e%60)+'s';}
+    document.getElementById('msg').textContent='switching… '+Math.floor(e/60)+'m '+(e%60)+'s';}
 }
 async function sw(id){switchStart=Date.now();
   const r=await fetch('/api/switch/'+id,{method:'POST'}); const s=await r.json();
@@ -279,4 +301,4 @@ poll(); setInterval(poll,5000);
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=9000)
+    app.run(host="0.0.0.0", port=9000, threaded=True)
