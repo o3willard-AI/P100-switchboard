@@ -322,5 +322,31 @@ class TestLanReachability(unittest.TestCase):
         self.assertEqual(MODELS["flashnext"]["port"], 8081)
 
 
+class TestPersistentServiceUnit(unittest.TestCase):
+    """MSW-07: the persistent user unit file exists with the required
+    directives (no auto-start of any model; /usr/bin/python3 only)."""
+
+    def test_unit_file_exists_with_required_directives(self):
+        from pathlib import Path
+        unit = Path(__file__).parent.parent / "systemd" / "model-switcher.service"
+        self.assertTrue(unit.exists(), "systemd/model-switcher.service missing")
+        text = unit.read_text()
+        for directive in (
+            "ExecStart=/usr/bin/python3 app.py",
+            "WorkingDirectory=%h/model-switcher",
+            "Restart=on-failure",
+            "WantedBy=default.target",
+        ):
+            self.assertIn(directive, text, f"directive missing: {directive}")
+
+    def test_unit_does_not_autostart_models_or_use_user_flag(self):
+        from pathlib import Path
+        text = (Path(__file__).parent.parent / "systemd"
+                / "model-switcher.service").read_text()
+        # No --user flag (it IS a user unit) and no model-start hook.
+        self.assertNotIn("--user", text)
+        self.assertNotIn("ExecStartPre", text)
+
+
 if __name__ == "__main__":
     unittest.main()
