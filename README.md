@@ -49,6 +49,39 @@ switcher's own :9000, never expose beyond the LAN):
   script lives in this repo; the patched `run.sh` itself stays on the box
   (third-party fork).
 
+## Persistent service (systemd user unit)
+
+The switcher runs as a persistent user unit (not a transient
+`systemd-run` unit), so it survives a cold boot of infer-p100. Install
+**once per deployment** on the box:
+
+```bash
+bash scripts/install-service.sh
+```
+
+This copies `systemd/model-switcher.service` to
+`~/.config/systemd/user/`, runs `systemctl --user daemon-reload`, and
+`systemctl --user enable --now model-switcher`. Idempotent — re-running
+is safe. Uses `/usr/bin/python3` (Flask is preinstalled there; no venv,
+no pip installs). The unit only serves the UI — it does NOT auto-start
+any model.
+
+### Reboot behavior
+
+After a cold boot: Qwen comes up automatically (`llama-server.service`
+is enabled and lingered), and the switcher UI (:9000) comes up
+automatically. Inkling and Flash-Next stay **stopped** until someone
+clicks a switch in the UI (loading a Strata model is a deliberate,
+VRAM-heavy action).
+
+### Follow-up / not yet done
+
+Auto-restoring the last-used model on boot is **not implemented**. The
+state store knows which model was `current` at shutdown, but restoring
+it must reconcile with Qwen's `llama-server` auto-starting on its own
+(VRAM would be claimed twice). Deliberately left out; revisit once the
+Qwen auto-start vs. restore-ordering question is decided.
+
 ## Architecture
 
 - **Stack:** Python 3 + Flask + a single self-contained HTML page (no build step,

@@ -1,0 +1,13 @@
+[Unit]
+Description=Model switcher — web UI for Qwen 27B / Inkling 2 / Flash-Next (infer-p100)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/model-switcher
+ExecStart=/usr/bin/python3 app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
