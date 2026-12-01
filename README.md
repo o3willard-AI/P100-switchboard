@@ -27,6 +27,28 @@ harness gets a *connection-refused* error instead of silently talking to the
 wrong model. `qwen27b` is a systemd user service; the other two are foreground
 processes.
 
+## LAN reachability
+
+Every model binds `0.0.0.0` (LAN-trusted, no auth — same convention as the
+switcher's own :9000, never expose beyond the LAN):
+
+- `qwen27b` (`llama-server.service`): already `--host 0.0.0.0` — no change.
+- `flashnext`: `run.sh` already accepts `--host`; the registry passes
+  `--host 0.0.0.0`.
+- `inkling2`: `engine-inkling2/run.sh` does NOT forward `--host` (it takes
+  positional args only), so the registry alone cannot fix it. Run this
+  **once per deployment** on infer-p100 to patch the local `run.sh`:
+
+  ```bash
+  bash scripts/patch-inkling-host.sh
+  ```
+
+  It idempotently adds a 4th `HOST` positional (default `127.0.0.1`,
+  preserving old 3-arg invocations) and forwards `--host "$HOST"` to
+  `ink2_server.py`. The switcher passes `0.0.0.0` as that arg. The patch
+  script lives in this repo; the patched `run.sh` itself stays on the box
+  (third-party fork).
+
 ## Architecture
 
 - **Stack:** Python 3 + Flask + a single self-contained HTML page (no build step,
