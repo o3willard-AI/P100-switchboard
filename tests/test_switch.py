@@ -289,5 +289,38 @@ class TestSwitchingStatesAndGuard(unittest.TestCase):
         self.assertIsNone(manager._switching)
 
 
+class TestLanReachability(unittest.TestCase):
+    """MSW-05: every model binds 0.0.0.0 (LAN), distinct ports intact."""
+
+    def test_each_model_binds_all_interfaces(self):
+        from app import MODELS
+        # flashnext: explicit --host flag
+        self.assertIn("0.0.0.0", MODELS["flashnext"]["start"])
+        self.assertEqual(
+            MODELS["flashnext"]["start"],
+            ["bash", "run.sh", "/data/flash-next", "--port", "8081", "--host", "0.0.0.0"],
+        )
+        # inkling2: 4th positional arg (HOST) after the patch script lands
+        self.assertIn("0.0.0.0", MODELS["inkling2"]["start"])
+        self.assertEqual(
+            MODELS["inkling2"]["start"],
+            ["bash", "engine-inkling2/run.sh", "/data/inkling2", "256k", "8080", "0.0.0.0"],
+        )
+        # qwen27b: systemd unit (externally configured --host 0.0.0.0);
+        # its registry start is the systemctl call, unchanged.
+        self.assertEqual(
+            MODELS["qwen27b"]["start"],
+            ["systemctl", "--user", "start", "llama-server"],
+        )
+
+    def test_distinct_ports_preserved(self):
+        from app import MODELS
+        ports = [spec["port"] for spec in MODELS.values()]
+        self.assertEqual(len(set(ports)), 3)  # no collisions
+        self.assertEqual(MODELS["qwen27b"]["port"], 1234)
+        self.assertEqual(MODELS["inkling2"]["port"], 8080)
+        self.assertEqual(MODELS["flashnext"]["port"], 8081)
+
+
 if __name__ == "__main__":
     unittest.main()

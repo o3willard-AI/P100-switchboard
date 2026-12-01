@@ -45,7 +45,7 @@ MODELS = {
     "inkling2": {
         "name": "Inkling 2 Mini",
         "kind": "process-group",
-        "start": ["bash", "engine-inkling2/run.sh", "/data/inkling2", "256k"],
+        "start": ["bash", "engine-inkling2/run.sh", "/data/inkling2", "256k", "8080", "0.0.0.0"],
         "cwd": str(Path.home() / "Scream-P100"),
         "port": 8080,
         "health_path": "/health",
@@ -56,7 +56,7 @@ MODELS = {
     "flashnext": {
         "name": "Flash-Next (UD-Q4_K_XL)",
         "kind": "process-group",
-        "start": ["bash", "run.sh", "/data/flash-next", "--port", "8081"],
+        "start": ["bash", "run.sh", "/data/flash-next", "--port", "8081", "--host", "0.0.0.0"],
         "cwd": str(Path.home() / "Scream-P100"),
         "port": 8081,
         "health_path": "/health",
