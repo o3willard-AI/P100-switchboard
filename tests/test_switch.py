@@ -39,6 +39,7 @@ class TestSwitchOrdering(unittest.TestCase):
             health_check_fn=MagicMock(return_value=True),
             wait_port_free_fn=MagicMock(return_value=True),
             poll_interval=0,
+            wait_vram_idle_fn=MagicMock(return_value=True),
         )
 
     def test_stop_current_before_start_target(self):
@@ -210,6 +211,7 @@ class TestSwitchingStatesAndGuard(unittest.TestCase):
             health_check_fn=MagicMock(return_value=True),
             wait_port_free_fn=MagicMock(return_value=True),
             poll_interval=0,
+            wait_vram_idle_fn=MagicMock(return_value=True),
         )
 
     def test_switching_states_during_switch(self):
@@ -243,6 +245,7 @@ class TestSwitchingStatesAndGuard(unittest.TestCase):
             health_check_fn=MagicMock(return_value=True),
             wait_port_free_fn=MagicMock(return_value=True),
             poll_interval=0,
+            wait_vram_idle_fn=MagicMock(return_value=True),
         )
         with patch.object(manager, "stop", return_value=True), \
              patch("app.subprocess.Popen", side_effect=OSError("boom")):
@@ -264,6 +267,7 @@ class TestSwitchingStatesAndGuard(unittest.TestCase):
             health_check_fn=MagicMock(return_value=True),
             wait_port_free_fn=MagicMock(return_value=True),
             poll_interval=0,
+            wait_vram_idle_fn=MagicMock(return_value=True),
         )
         manager._wait_healthy = blocking_wait_healthy
 
@@ -346,6 +350,74 @@ class TestPersistentServiceUnit(unittest.TestCase):
         # No --user flag (it IS a user unit) and no model-start hook.
         self.assertNotIn("--user", text)
         self.assertNotIn("ExecStartPre", text)
+
+
+class TestVramIdleWait(unittest.TestCase):
+    """MSW-08: switch waits for VRAM idle before start; _wait_vram_idle
+    semantics (idle / busy-timeout / probe-failure => True)."""
+
+    def setUp(self):
+        self.store = MagicMock()
+        self.store.load.return_value = {
+            "current": "flashnext", "last_switch": None, "history": [],
+        }
+        self.manager = ModelManager(
+            store=self.store,
+            health_check_fn=MagicMock(return_value=True),
+            wait_port_free_fn=MagicMock(return_value=True),
+            poll_interval=0,
+            wait_vram_idle_fn=MagicMock(return_value=True),
+        )
+
+    def test_switch_waits_vram_idle_between_stop_and_start(self):
+        order = []
+        real_vram = MagicMock(return_value=True)
+
+        def stop_rec(m): order.append("stop"); return True
+        def start_rec(m): order.append("start"); return True
+        def vram_rec(): order.append("vram"); return real_vram()
+
+        with patch.object(self.manager, "stop", side_effect=stop_rec), \
+             patch.object(self.manager, "start", side_effect=start_rec), \
+             patch.object(self.manager, "wait_vram_idle_fn", side_effect=vram_rec):
+            result = self.manager.switch("inkling2")
+        self.assertTrue(result["success"])
+        self.assertLess(order.index("stop"), order.index("vram"))
+        self.assertLess(order.index("vram"), order.index("start"))
+
+    def test_vram_not_idle_blocks_switch_and_keeps_current(self):
+        with patch.object(self.manager, "stop", return_value=True) as mock_stop, \
+             patch.object(self.manager, "start", return_value=True) as mock_start, \
+             patch.object(self.manager, "wait_vram_idle_fn", return_value=False):
+            result = self.manager.switch("inkling2")
+        self.assertFalse(result["success"])
+        self.assertIn("VRAM did not free in time", result["error"])
+        self.assertEqual(result["current"], "flashnext")  # unchanged
+        mock_stop.assert_called()
+        mock_start.assert_not_called()
+
+    def test_wait_vram_idle_true_when_all_below_threshold(self):
+        ok = subprocess.CompletedProcess([], 0, stdout="120\n88\n")
+        manager = ModelManager(poll_interval=0)
+        with patch("app.subprocess.run", return_value=ok):
+            self.assertTrue(manager._wait_vram_idle(timeout=5, threshold_mib=512))
+
+    def test_wait_vram_idle_false_on_timeout_when_busy(self):
+        busy = subprocess.CompletedProcess([], 0, stdout="7000\n12\n")
+        manager = ModelManager(poll_interval=0)
+        with patch("app.subprocess.run", return_value=busy):
+            self.assertFalse(manager._wait_vram_idle(timeout=0, threshold_mib=512))
+
+    def test_wait_vram_idle_true_when_probe_fails(self):
+        manager = ModelManager(poll_interval=0)
+        with patch("app.subprocess.run", side_effect=OSError("no nvidia-smi")):
+            self.assertTrue(manager._wait_vram_idle(timeout=5))
+        failed = subprocess.CompletedProcess([], 1, stdout="")
+        with patch("app.subprocess.run", return_value=failed):
+            self.assertTrue(manager._wait_vram_idle(timeout=5))
+        junk = subprocess.CompletedProcess([], 0, stdout="not-a-number\n")
+        with patch("app.subprocess.run", return_value=junk):
+            self.assertTrue(manager._wait_vram_idle(timeout=5))
 
 
 if __name__ == "__main__":
