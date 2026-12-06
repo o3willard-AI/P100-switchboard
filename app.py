@@ -42,16 +42,16 @@ MODELS = {
         "ctx": "128k",
         "model": "Qwen3.8-27B",
     },
-    "inkling2": {
-        "name": "Inkling 2 Mini",
+    "q4e": {
+        "name": "Qwen4-35B-A3B (q4e)",
         "kind": "process-group",
-        "start": ["bash", "-c", "INK2_THINK_BUDGET=1024 INK2_EFFORT=none bash engine-inkling2/run.sh /data/inkling2 256k 8080 0.0.0.0"],
+        "start": ["bash", "run.sh", "/data/qwen4-35b-q4e", "--port", "8080", "--host", "0.0.0.0"],
         "cwd": str(Path.home() / "Scream-P100"),
         "port": 8080,
         "health_path": "/health",
-        "load_timeout_s": 120,
-        "ctx": "256k",
-        "model": "inkling2-mini",
+        "load_timeout_s": 360,
+        "ctx": "768k",
+        "model": "qwen4-35b-a3b-ud-q4_k_xl",
     },
     "flashnext": {
         "name": "Flash-Next (UD-Q4_K_XL)",
