@@ -45,7 +45,7 @@ MODELS = {
     "inkling2": {
         "name": "Inkling 2 Mini",
         "kind": "process-group",
-        "start": ["bash", "engine-inkling2/run.sh", "/data/inkling2", "256k", "8080", "0.0.0.0"],
+        "start": ["bash", "-c", "INK2_THINK_BUDGET=0 INK2_EFFORT=none bash engine-inkling2/run.sh /data/inkling2 256k 8080 0.0.0.0"],
         "cwd": str(Path.home() / "Scream-P100"),
         "port": 8080,
         "health_path": "/health",
