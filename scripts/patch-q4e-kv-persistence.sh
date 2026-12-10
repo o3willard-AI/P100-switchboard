@@ -9,10 +9,14 @@
 #   - with Q4E_STATE_DIR set: QUIT, end of stdin and SIGTERM save before exit
 #   - --restore DIR (or Q4E_STATE_DIR) restores at startup; empty/absent = clean start
 #   - a model/layout fingerprint: a set from another model is refused, never written over
+#   - SHA-256 file hashes; optional HMAC signing with Q4E_STATE_KEY_FILE
+#   - each conversation's pictures' places (images=...), restored with it
 #
-# Base: Megla123/Scream-P100 at 20e8f0b ("q4e: our own engine ..."). Upstream
-# main has moved on (picture input adds per-slot state this patch does not save
-# yet); on another base `git apply --check` fails and the patch must be ported.
+# Base: Megla123/Scream-P100 at bdb2f60 ("Inkling 2: a reply the server cuts ...").
+# On another base `git apply --check` fails and the patch must be ported. A
+# checkout with the first patch (b475a16, on 20e8f0b) is such a checkout: move
+# it to bdb2f60 first (and rerun upstream's setup.sh: run.sh and the profiles
+# changed upstream).
 #
 # Idempotent: a checkout that already has the change (committed or not) is
 # left alone. Run on infer-p100:
@@ -41,7 +45,7 @@ elif git -C "$REPO" apply --check "$PATCH" 2>/dev/null; then
   echo "q4e KV persistence applied to $REPO (working tree; not committed)"
 else
   echo "error: the patch does not apply to $REPO at $(git -C "$REPO" rev-parse --short HEAD)."
-  echo "       It was made against 20e8f0b; this checkout has diverged, so the patch needs porting."
+  echo "       It was made against bdb2f60; this checkout has diverged, so the patch needs porting."
   git -C "$REPO" apply --check "$PATCH" || true
   exit 1
 fi

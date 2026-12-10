@@ -1,52 +1,19 @@
-From b475a163735c9ba00453e18556ccc3f93995d2a5 Mon Sep 17 00:00:00 2001
-From: o3willard-AI <196494137+o3willard-AI@users.noreply.github.com>
-Date: Thu, 10 Dec 2026 07:00:25 +0000
-Subject: [PATCH] q4e: save and restore conversations across a restart (SAVEALL
- / SAVE, --restore, Q4E_STATE_DIR)
-
-A restarted engine no longer reads every conversation again: it saves each conversation's tokens,
-K/V, recurrent states and checkpoints to a folder, and a restart restores them, so the next prompt
-of a conversation reads only its new tokens.
-
-- SAVEALL [DIR] saves every slot and parked conversation; SAVE <slot> [DIR] one slot. Both reply
-  SAVED <n> <ms>. With Q4E_STATE_DIR set, QUIT, the end of stdin and SIGTERM save there before exit.
-- --restore DIR (or Q4E_STATE_DIR) restores at startup, before INFO: slot 0's conversation goes back
-  into slot 0, the others into the park pool. An empty or absent folder is a clean start.
-- Each set carries a fingerprint of the model and the engine's state layout; a set from another model
-  or layout is refused with an ERROR line (a clean start) and is never written over.
-- Saves are atomic (state.tmp, then renamed); every file's size and hash is checked before any state
-  is touched, and a damaged conversation is refused on its own.
-- The mock saves and restores tokens; test_protocol.py has 7 new tests.
-
-Checked on two P100 with the 768k profile: a restored engine continues exactly as an uninterrupted
-one (200 greedy tokens and a seeded sampled turn, identical), reading only the new tokens (RESUME 6010
-of 6035); a set saved by a model with one changed weight is refused.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- engine-q4e/serve/test_protocol.py | 190 ++++++++++++-
- engine-q4e/src/gguf_min.hpp       |   1 +
- engine-q4e/src/q4e.cu             | 405 ++++++++++++++++++++++++++++
- engine-q4e/src/q4e_mock.cpp       |  54 ++++
- engine-q4e/src/q4e_serve.cpp      | 424 +++++++++++++++++++++++++++++-
- engine-q4e/src/q4e_serve.hpp      |  79 ++++++
- 6 files changed, 1150 insertions(+), 3 deletions(-)
- mode change 100644 => 100755 engine-q4e/serve/test_protocol.py
+q4e conversation persistence (save / restore, SHA-256, signed sets, pictures) against Megla123/Scream-P100 bdb2f60
+commits: b25134c 5329cab 
 
 diff --git a/engine-q4e/serve/test_protocol.py b/engine-q4e/serve/test_protocol.py
-old mode 100644
-new mode 100755
-index 4693867..63d4bf4
+index 92a13b8..3bb8163 100755
 --- a/engine-q4e/serve/test_protocol.py
 +++ b/engine-q4e/serve/test_protocol.py
-@@ -4,10 +4,13 @@
+@@ -4,10 +4,14 @@
  Each test starts the mock with its own settings and talks to it on stdin/stdout as Strata's server does: the handshake,
  greedy replies, max_new, drafts (prompt lookup, the draft layer) that leave the reply unchanged, sampling with a seed (the
  same with and without drafts), logit_bias, the conversation reuse (RESUME) through the recurrent states' copies, STOP while
 -writing and while reading, a STOP that came before a request line, refused lines, QUIT and the end of stdin.
 +writing and while reading, a STOP that came before a request line, refused lines, QUIT and the end of stdin; saved
 +conversations (SAVE, SAVEALL, --restore, Q4E_STATE_DIR with QUIT / the end of stdin / SIGTERM, another model's set refused
-+and never written over, damaged files refused, no set: a clean start).
++and never written over, damaged files refused, no set: a clean start; SHA-256 file hashes, a set of the older format refused
++and replaced, sets signed with Q4E_STATE_KEY_FILE and a forged one refused, pictures' places saved and restored).
  Plain Python 3, no packages. MOCK defaults to engine-q4e/build/q4e-mock (serve/build_mock.sh builds it)."""
  import os
  import queue
@@ -54,7 +21,7 @@ index 4693867..63d4bf4
  import subprocess
  import sys
  import tempfile
-@@ -272,6 +275,191 @@ def quit_and_end_of_input():
+@@ -343,6 +347,361 @@ def quit_and_end_of_input():
      assert [x.split()[5] for x in lines[:-1] if x.startswith("DONE")] == ["stop", "length"], lines
  
  
@@ -197,7 +164,7 @@ index 4693867..63d4bf4
 +            b[17] ^= 0x40
 +            f.write_bytes(b)
 +        else:
-+            (d / "state" / "index").write_text("format=q4e-state-1\nconversations=3\n")
++            (d / "state" / "index").write_text("format=q4e-state-2\nfingerprint=mock-1:248320\nconversations=3\n")
 +        mark = err_mark()
 +        e = Engine(["--restore", str(d)])
 +        log = err_since(mark)
@@ -243,6 +210,176 @@ index 4693867..63d4bf4
 +    e.close()
 +
 +
++def manifest(path):
++    return dict(line.split("=", 1) for line in Path(path).read_text().splitlines())
++
++
++def save_one(d, ids=PROMPT, args=(), **env):
++    """a set of one conversation (ids) in d -> the reply"""
++    e = Engine(args, **env)
++    toks, _, _, _ = e.gen(ids)
++    e.send(f"SAVEALL {d}")
++    line = e.line()
++    assert line.startswith("SAVED 1 "), line
++    assert e.close() == 0
++    return toks
++
++
++@test
++def file_hashes_are_sha256():
++    import hashlib
++    d = TMP / "st-sha"
++    save_one(d)
++    m = manifest(d / "state" / "conv-000" / "manifest")
++    size, h = m["ctx.bin"].split()
++    data = (d / "state" / "conv-000" / "ctx.bin").read_bytes()
++    assert m["format"] == "q4e-conv-2" and int(size) == len(data) and h == hashlib.sha256(data).hexdigest(), m
++    assert manifest(d / "state" / "index")["format"] == "q4e-state-2"
++
++
++@test
++def older_format_refused_then_replaced_unknown_kept():
++    d = TMP / "st-v1"
++    toks = save_one(d)
++    idx = d / "state" / "index"
++    idx.write_text(idx.read_text().replace("format=q4e-state-2", "format=q4e-state-1"))
++    mark = err_mark()
++    e = Engine(["--restore", str(d)], Q4E_STATE_DIR=str(d))
++    log = err_since(mark)
++    assert "REFUSED" in log and "q4e-state-1" in log and "older engine" in log, log
++    _, _, r, _ = e.gen(PROMPT + toks)
++    assert r == 0, r   # a clean start
++    assert e.close() == 0   # QUIT saves into Q4E_STATE_DIR: the older set goes
++    assert "older format q4e-state-1" in err_since(mark) and manifest(idx)["format"] == "q4e-state-2"
++    # a format this engine does not know (a newer engine's) is never written over
++    idx.write_text(idx.read_text().replace("format=q4e-state-2", "format=q4e-state-9"))
++    before = idx.read_text()
++    e = Engine()
++    e.gen(PROMPT)
++    e.send(f"SAVEALL {d}")
++    line = e.line()
++    assert line.startswith("ERR SAVEALL: ") and "q4e-state-9" in line and "not written over" in line, line
++    e.close()
++    assert idx.read_text() == before
++
++
++def key_file(name, mode=0o600):
++    k = TMP / name
++    k.write_bytes(os.urandom(32))
++    os.chmod(k, mode)
++    return str(k)
++
++
++@test
++def signed_sets_and_a_forged_one_refused():
++    import hashlib
++    key, other = key_file("k1"), key_file("k2")
++    d = TMP / "st-signed"
++    toks = save_one(d, Q4E_STATE_KEY_FILE=key)
++    conv = d / "state" / "conv-000"
++    for f in (d / "state" / "index", conv / "manifest"):
++        assert f.read_text().splitlines()[-1].startswith("hmac="), f
++    n = saved_positions(d)
++
++    def restore(**env):
++        mark = err_mark()
++        e = Engine(["--restore", str(d)], **env)
++        _, _, r, _ = e.gen(PROMPT + toks)
++        e.close()
++        return r, err_since(mark)
++
++    r, log = restore(Q4E_STATE_KEY_FILE=key)
++    assert r == n and "signed and checked" in log, (r, log)
++    for env, why in (({}, "this engine has no key"), ({"Q4E_STATE_KEY_FILE": other}, "not signed with this engine's key")):
++        r, log = restore(**env)
++        assert r == 0 and "REFUSED" in log and why in log, (env, r, log)
++    # a forged conversation: another token in ctx.bin, its size and SHA-256 written into the manifest as the engine would
++    ctx = bytearray((conv / "ctx.bin").read_bytes())
++    ctx[8] ^= 1
++    (conv / "ctx.bin").write_bytes(ctx)
++    text = (conv / "manifest").read_text()
++    old = [x for x in text.splitlines() if x.startswith("ctx.bin=")][0]
++    forged = text.replace(old, f"ctx.bin={len(ctx)} {hashlib.sha256(ctx).hexdigest()}")
++    (conv / "manifest").write_text(forged)
++    r, log = restore(Q4E_STATE_KEY_FILE=key)
++    assert r == 0 and "REFUSED" in log and "not signed with this engine's key" in log, (r, log)
++    (conv / "manifest").write_text("\n".join(x for x in forged.splitlines() if not x.startswith("hmac=")) + "\n")
++    r, log = restore(Q4E_STATE_KEY_FILE=key)
++    assert r == 0 and "REFUSED" in log and "is not signed" in log, (r, log)
++    # without a key the hash alone does not tell a forged set: it comes back (what Q4E_STATE_KEY_FILE is for)
++    idx = d / "state" / "index"
++    idx.write_text("\n".join(x for x in idx.read_text().splitlines() if not x.startswith("hmac=")) + "\n")
++    r, log = restore()
++    assert ": 1 restored" in log and "REFUSED" not in log, log
++    # a key file others may read: no save, no restore, said at the start
++    loose = key_file("k3", 0o644)
++    mark = err_mark()
++    e = Engine(Q4E_STATE_KEY_FILE=loose)
++    e.gen(PROMPT)
++    e.send(f"SAVEALL {TMP / 'st-loose'}")
++    line = e.line()
++    e.close()
++    assert line.startswith("ERR SAVEALL: ") and "chmod 600" in line, line
++    assert "ERROR" in err_since(mark) and not (TMP / "st-loose" / "state").exists()
++
++
++@test
++def pictures_saved_and_restored():
++    import json
++    PAD = 248056
++    log = TMP / "pics-save.log"
++    f = sve(TMP / "b.sve", [(2, 2, 1.0), (2, 1, 50.0)])
++    ids = [1, 2] + [PAD] * 4 + [3] + [PAD] * 2 + [4, 5]
++    d = TMP / "st-pics"
++
++    def geni(e, ids):
++        e.send(f"GENI 3 img_keys=aa,bb {f} {','.join(map(str, ids))}")
++        lines = [e.line()]
++        while lines[-1].split()[0] not in ("DONE", "ERR"):
++            lines.append(e.line())
++        assert lines[-1].startswith("DONE"), lines
++        return [x for x in lines if x.split()[0] in ("RESUME", "T")]   # where it read from, its tokens
++
++    def events(kind):
++        return [json.loads(x) for x in open(log) if f'"ev":"{kind}"' in x]
++
++    # uninterrupted: the pictures' turn, then the next turn reuses all of it
++    a = Engine(("--vision",), Q4E_MOCK_CKPT=1)
++    t1 = geni(a, ids)
++    t2 = geni(a, ids + [6, 7])
++    a.close()
++    # the same first turn, saved with its pictures' places
++    b = Engine(("--vision",), Q4E_MOCK_LOG=log, Q4E_MOCK_CKPT=1)
++    assert geni(b, ids) == t1
++    b.send(f"SAVEALL {d}")
++    assert b.line().startswith("SAVED 1 ")
++    b.close()
++    m = manifest(d / "state" / "conv-000" / "manifest")
++    assert m["images"] == "2:2:2,7:2:1", m
++    # restored: the places come back, and the next turn is the uninterrupted one's
++    c = Engine(("--vision", "--restore", str(d)), Q4E_MOCK_LOG=log, Q4E_MOCK_CKPT=1)
++    assert events("restore")[-1]["images"] == "2:2:2,7:2:1", events("restore")[-1:]
++    assert geni(c, ids + [6, 7]) == t2 and t2[0] == "RESUME 11", t2
++    c.close()
++    # without --vision a conversation with pictures is refused (a clean start)
++    mark = err_mark()
++    e = Engine(("--restore", str(d)))
++    log2 = err_since(mark)
++    assert "REFUSED" in log2 and "without --vision" in log2, log2
++    e.close()
++    # places that do not fit its tokens are refused: none (picture cells as plain tokens), one past the end
++    man = d / "state" / "conv-000" / "manifest"
++    good = man.read_text()
++    for bad, why in (("", "outside the vocabulary"), ("2:2:2,7:2:4", "past the conversation"), ("2:2", "malformed")):
++        man.write_text(good.replace("images=2:2:2,7:2:1", "images=" + bad))
++        mark = err_mark()
++        e = Engine(("--vision", "--restore", str(d)))
++        log2 = err_since(mark)
++        assert "REFUSED" in log2 and why in log2, (bad, log2)
++        e.close()
++    man.write_text(good)
++
++
  def main():
      if not Path(MOCK).exists():
          sys.exit(f"no {MOCK}: build it with serve/build_mock.sh")
@@ -259,20 +396,20 @@ index d7228d8..d64c603 100644
      struct Map { void* base = nullptr; size_t size = 0; int fd = -1; };
      std::vector<Map> maps_;
 diff --git a/engine-q4e/src/q4e.cu b/engine-q4e/src/q4e.cu
-index 31e6b9c..d31cfcb 100644
+index 72ed6f3..afcbc2f 100644
 --- a/engine-q4e/src/q4e.cu
 +++ b/engine-q4e/src/q4e.cu
-@@ -17,7 +17,9 @@
- #include <unistd.h>
+@@ -20,7 +20,9 @@
  
  #include <algorithm>
+ #include <cctype>
 +#include <cerrno>
  #include <chrono>
 +#include <climits>
  #include <cmath>
  #include <cstdio>
  #include <cstdlib>
-@@ -2226,6 +2228,394 @@ struct Engine {
+@@ -2733,6 +2735,384 @@ struct Engine {
          if (s == 0) adopted();
          p.used = ++park_clock;
      }
@@ -280,10 +417,11 @@ index 31e6b9c..d31cfcb 100644
 +    // conversation's files hold what park_slot keeps (each_slot_buf's buffers for its positions) in two files: states.bin the
 +    // recurrent states (card 0's, card 1's; then slot 0's checkpoints: the device one, each host one, a card's each_state bytes
 +    // each) and kv.bin the rest (each card's K/V rows, raw and pooled keys); ctx.bin its tokens (int32); its manifest the sizes
-+    // and hashes. Back, slot 0's conversation goes into slot 0 as unpark brings one (two tiers: its host rows and an empty cache,
-+    // every block read from host memory until a window takes it), the others into the parked pool, from where a prompt that
-+    // starts with one brings it into a slot. Every one is its exact tokens, so one that came back is only ever used for a prompt
-+    // that starts with them
++    // and SHA-256s, and its pictures (where each is: their rows are read already, their K/V is among the others; set_slot_images
++    // makes the rotary table from them, as unpark does). Back, slot 0's conversation goes into slot 0 as unpark brings one (two
++    // tiers: its host rows, the caches the identity again or empty), the others into the parked pool, from where a prompt that
++    // starts with one brings it into a slot. Every one is its exact tokens (a picture's cells are ids of that picture), so one
++    // that came back is only ever used for a prompt that starts with them
 +    struct ConvPart {
 +        void* p;   // its bytes (a card's memory, or host memory)
 +        size_t n;
@@ -345,13 +483,13 @@ index 31e6b9c..d31cfcb 100644
 +    std::string fp_cache;
 +    const std::string& state_fingerprint() {
 +        if (!fp_cache.empty()) return fp_cache;
-+        Hash64 h;
++        Sha256 h;
 +        auto u64 = [&](uint64_t v) { h.add(&v, 8); };
 +        auto str = [&](const std::string& s) {
 +            u64(s.size());
 +            h.add(s.data(), s.size());
 +        };
-+        str("q4e-conv-1");
++        str(CONV_FORMAT);
 +        str(model_name());
 +        for (const auto& kv : g.tensors()) {
 +            const GTensor& t = kv.second;
@@ -370,23 +508,24 @@ index 31e6b9c..d31cfcb 100644
 +                for (const ConvPart& x : conv_parts(kc, 0, np)) u64(x.n), u64(x.state);
 +            u64(state_floats(kc));
 +        }
-+        fp_cache = hex64(h.value());
++        fp_cache = h.hex();
 +        return fp_cache;
 +    }
-+    // conversation toks into folder d: parts[c] card c's parts; with_ck: slot 0's device checkpoint (at ck_pos), hk its host ones
-+    void save_conv(const std::string& d, const std::vector<int>& toks, const std::vector<ConvPart> (&parts)[2], const char* kind, int slot,
-+                   long used, bool with_ck, const std::vector<const HostCkpt*>& hk, Staging& st) {
++    // conversation toks (its pictures geo) into folder d: parts[c] card c's parts; with_ck: slot 0's device checkpoint (at
++    // ck_pos), hk its host ones
++    void save_conv(const std::string& d, const std::vector<int>& toks, const std::vector<Image>& geo, const std::vector<ConvPart> (&parts)[2],
++                   const char* kind, int slot, long used, bool with_ck, const std::vector<const HostCkpt*>& hk, Staging& st) {
 +        std::string hp;
 +        for (const HostCkpt* c : hk) hp += (hp.empty() ? "" : ",") + std::to_string(c->pos);
-+        Manifest m{{"format", "q4e-conv-1"}, {"fingerprint", state_fingerprint()}, {"model", model_name()}, {"kind", kind},
++        Manifest m{{"format", CONV_FORMAT}, {"fingerprint", state_fingerprint()}, {"model", model_name()}, {"kind", kind},
 +                   {"slot", std::to_string(slot)}, {"positions", std::to_string(toks.size())}, {"used", std::to_string(used)},
-+                   {"ck_pos", std::to_string(with_ck ? ck_pos : -1)}, {"hck", hp}};
++                   {"ck_pos", std::to_string(with_ck ? ck_pos : -1)}, {"hck", hp}, {"images", images_text(geo)}};
 +        static_assert(sizeof(int) == 4, "ctx.bin holds int32 tokens");
 +        {
 +            StateFile f = StateFile::create(d + "/ctx.bin");
 +            f.put(toks.data(), toks.size() * 4);
 +            f.finish();
-+            m.emplace_back("ctx.bin", std::to_string(f.bytes()) + " " + hex64(f.hash()));
++            m.emplace_back("ctx.bin", std::to_string(f.bytes()) + " " + f.hash());
 +        }
 +        {
 +            StateFile f = StateFile::create(d + "/states.bin");
@@ -398,7 +537,7 @@ index 31e6b9c..d31cfcb 100644
 +            for (const HostCkpt* hc : hk)
 +                for (int c = 0; c < 2; ++c) part_out(f, k[c], hc->h[c], state_floats(k[c]) * 4, true, st);
 +            f.finish();
-+            m.emplace_back("states.bin", std::to_string(f.bytes()) + " " + hex64(f.hash()));
++            m.emplace_back("states.bin", std::to_string(f.bytes()) + " " + f.hash());
 +        }
 +        {
 +            StateFile f = StateFile::create(d + "/kv.bin");
@@ -406,7 +545,7 @@ index 31e6b9c..d31cfcb 100644
 +                for (const ConvPart& x : parts[c])
 +                    if (!x.state) part_out(f, k[c], x.p, x.n, x.host, st);
 +            f.finish();
-+            m.emplace_back("kv.bin", std::to_string(f.bytes()) + " " + hex64(f.hash()));
++            m.emplace_back("kv.bin", std::to_string(f.bytes()) + " " + f.hash());
 +        }
 +        write_manifest(d + "/manifest", m);   // the manifest last: a conversation with one is whole
 +    }
@@ -434,7 +573,7 @@ index 31e6b9c..d31cfcb 100644
 +            if (s == 0)
 +                for (const HostCkpt& c : hck)
 +                    if (c.pos > 0 && c.pos <= npos) hk.push_back(&c);
-+            save_conv(conv_dir(into, n++), h, parts, s == 0 ? "live" : "slot", s, 0, with_ck, hk, st);
++            save_conv(conv_dir(into, n++), h, geo_upto(s, npos), parts, s == 0 ? "live" : "slot", s, 0, with_ck, hk, st);
 +            done.push_back(&h);
 +        }
 +        if (slot >= 0) return n;
@@ -444,7 +583,7 @@ index 31e6b9c..d31cfcb 100644
 +        for (const Parked* p : ps) {
 +            if (p->toks.empty() || seen(p->toks)) continue;
 +            const std::vector<ConvPart> parts[2] = {parked_parts(*p, 0), parked_parts(*p, 1)};
-+            save_conv(conv_dir(into, n++), p->toks, parts, "parked", -1, p->used, false, {}, st);
++            save_conv(conv_dir(into, n++), p->toks, p->geo, parts, "parked", -1, p->used, false, {}, st);
 +            done.push_back(&p->toks);
 +        }
 +        return n;
@@ -459,41 +598,26 @@ index 31e6b9c..d31cfcb 100644
 +        return (long) x;
 +    }
 +    // a file of folder d: its size and hash as the manifest says, the size as the layout here expects and on the disk -> the hash
-+    static uint64_t file_check(const Manifest& m, const std::string& d, const std::string& name, uint64_t bytes) {
++    static std::string file_check(const Manifest& m, const std::string& d, const std::string& name, uint64_t bytes) {
 +        std::istringstream is(manifest_get(m, name));
 +        unsigned long long b = 0;
-+        std::string hs;
-+        if (!(is >> b >> hs) || hs.size() != 16) throw std::runtime_error("the manifest's " + name + " line is malformed");
++        std::string hs, extra;
++        if (!(is >> b >> hs) || (is >> extra) || hs.size() != 64 || hs.find_first_not_of("0123456789abcdef") != std::string::npos)
++            throw std::runtime_error("the manifest's " + name + " line is malformed (not its size and its SHA-256)");
 +        if (b != bytes)
 +            throw std::runtime_error(name + ": the manifest says " + std::to_string(b) + " bytes, a conversation of its size here has " + std::to_string(bytes));
 +        const uint64_t on_disk = StateFile::size_of(d + "/" + name);
 +        if (on_disk != bytes) throw std::runtime_error(name + " has " + std::to_string(on_disk) + " bytes of " + std::to_string(bytes) + " (truncated or damaged)");
-+        return std::stoull(hs, nullptr, 16);
++        return hs;
 +    }
-+    static void hash_check(const StateFile& f, uint64_t want) {
-+        if (f.hash() != want) throw std::runtime_error(f.path() + " is damaged (its hash differs from the manifest's)");
-+    }
-+    void empty_tier_caches() {   // slot 0's caches of blocks on the cards (two tiers) hold none (as unpark leaves them)
-+        for (auto& kc : k) {
-+            CK(cudaSetDevice(kc.dev));
-+            std::vector<KvTier*> ts;
-+            for (auto& L : kc.L) ts.push_back(&L.kt);
-+            ts.push_back(&kc.mtp.kt);
-+            for (KvTier* t : ts)
-+                if (t->bt) {
-+                    CK(cudaMemsetAsync(t->bt, 0xFF, (size_t) (MAXPOS / 4) * 4, kc.st));
-+                    CK(cudaMemsetAsync(t->own, 0xFF, (size_t) t->cb * 4, kc.st));
-+                    CK(cudaMemsetAsync(t->ref, 0, (size_t) t->cb, kc.st));
-+                    CK(cudaMemsetAsync(t->hand, 0, 4, kc.st));
-+                }
-+        }
-+        sync();
++    static void hash_check(const StateFile& f, const std::string& want) {
++        if (f.hash() != want) throw std::runtime_error(f.path() + " is damaged or changed (its SHA-256 differs from the manifest's)");
 +    }
 +    // one saved conversation (folder d) back: "live" into slot 0, else into the parked pool. -> 1: back, 0: not (no room; said
 +    // why in why). Throws when it cannot be trusted (and then nothing of it stays)
 +    int restore_conv(const std::string& d, bool live_taken, std::string& why, long& order) {
 +        const Manifest m = read_manifest(d + "/manifest");
-+        if (manifest_get(m, "format") != "q4e-conv-1") throw std::runtime_error("format " + manifest_get(m, "format") + ", not q4e-conv-1");
++        if (manifest_get(m, "format") != CONV_FORMAT) throw std::runtime_error("format " + manifest_get(m, "format") + ", not " + CONV_FORMAT);
 +        if (manifest_get(m, "fingerprint") != state_fingerprint())
 +            throw std::runtime_error("saved by another model or engine layout (" + manifest_get(m, "fingerprint") + ", here " + state_fingerprint() + ")");
 +        const std::string kind = manifest_get(m, "kind");
@@ -524,8 +648,8 @@ index 31e6b9c..d31cfcb 100644
 +            for (const ConvPart& x : parts[c]) (x.state ? sb : kb) += x.n, cb[c] += x.n;
 +        const uint64_t ckb = (uint64_t) (state_floats(k[0]) + state_floats(k[1])) * 4;
 +        sb += (ckp >= 0 ? ckb : 0) + hpos.size() * ckb;
-+        const uint64_t h_ctx = file_check(m, d, "ctx.bin", (uint64_t) npos * 4), h_st = file_check(m, d, "states.bin", sb),
-+                       h_kv = file_check(m, d, "kv.bin", kb);
++        const std::string h_ctx = file_check(m, d, "ctx.bin", (uint64_t) npos * 4), h_st = file_check(m, d, "states.bin", sb),
++                          h_kv = file_check(m, d, "kv.bin", kb);
 +        std::vector<int> toks((size_t) npos);
 +        {
 +            StateFile f = StateFile::open(d + "/ctx.bin");
@@ -533,12 +657,12 @@ index 31e6b9c..d31cfcb 100644
 +            f.finish();
 +            hash_check(f, h_ctx);
 +        }
-+        for (int t : toks)
-+            if (t < 0 || t >= VOCAB) throw std::runtime_error("ctx.bin holds token " + std::to_string(t) + ", outside the vocabulary");
++        // its pictures: where they are (their K/V rows are among the others), for the rotary positions of what comes after them
++        const std::vector<Image> geo = images_parse(manifest_get(m, "images"), toks, VOCAB);
++        if (!geo.empty() && !k[0].rtab) throw std::runtime_error("it has pictures, and this engine was started without --vision");
 +        Staging st;
 +        if (live) {
 +            reset();   // slot 0 empty, no checkpoints
-+            empty_tier_caches();
 +            std::vector<HostCkpt> hk;
 +            try {   // parts: slot 0's own buffers
 +                {
@@ -573,7 +697,10 @@ index 31e6b9c..d31cfcb 100644
 +                    f.finish();
 +                    hash_check(f, h_kv);
 +                }
++                // as unpark leaves slot 0 (two tiers): the caches the identity again with its rows, or empty when it outgrew them
++                if (kv_tier && !kv_reident((int) npos)) kv_empty();
 +                sync();
++                set_slot_images(0, geo);   // its pictures' rotary positions (no rows: they are read already)
 +            } catch (...) {
 +                for (HostCkpt& c : hk)
 +                    for (float* h : c.h)
@@ -604,7 +731,7 @@ index 31e6b9c..d31cfcb 100644
 +            return 0;
 +        }
 +        Parked p;
-+        p.toks = std::move(toks), p.off = off, p.bytes = bytes;
++        p.toks = std::move(toks), p.geo = geo, p.off = off, p.bytes = bytes;
 +        for (int c = 0; c < 2; ++c) p.h[c] = park_pool[c] + off;
 +        const std::vector<ConvPart> into[2] = {parked_parts(p, 0), parked_parts(p, 1)};
 +        {
@@ -667,7 +794,7 @@ index 31e6b9c..d31cfcb 100644
      double t_cap = 0;   // seconds in capture_multi
      int n_cap = 0;
      // the graphs of multi windows of 1 .. TS rows (any layout: the kernels read it from d_mt / d_mtm), the window's and, with the
-@@ -3256,6 +3646,20 @@ class Served : public ServeEngine {
+@@ -3913,6 +4293,20 @@ class Served : public ServeEngine {
          return k;
      }
      std::string info() const override { return std::string("mtp=") + (mtp ? "nextn" : "off"); }
@@ -681,14 +808,14 @@ index 31e6b9c..d31cfcb 100644
 +        folded = false;
 +        d0 = -1;
 +        mout_gone();
-+        if (!sd0.empty()) sd0[0] = -1;
++        if (!sd0.empty()) sd0[0] = -1, smrow[0] = -1;
 +        return r;
 +    }
 +    std::string state_fingerprint() const override { return en.state_fingerprint(); }
  
    private:
      // the MTP layer reads its pending pairs, `last` the token of the last one (it must sit at the conversation's end)
-@@ -3377,6 +3781,7 @@ int main(int argc, char** argv) {
+@@ -4035,6 +4429,7 @@ int main(int argc, char** argv) {
      if (wants_serve(argc, argv)) {
          int code = 1;
          try {
@@ -697,15 +824,24 @@ index 31e6b9c..d31cfcb 100644
          } catch (const std::exception& e) {
              std::printf("ERR %s\n", e.what());
 diff --git a/engine-q4e/src/q4e_mock.cpp b/engine-q4e/src/q4e_mock.cpp
-index 91b2de8..5e12d87 100644
+index f5c8fa6..822e2ef 100644
 --- a/engine-q4e/src/q4e_mock.cpp
 +++ b/engine-q4e/src/q4e_mock.cpp
-@@ -136,6 +136,59 @@ public:
+@@ -70,6 +70,8 @@ public:
+             s += std::string(s.empty() ? "" : ",") + "[" + std::to_string(im.cell) + "," + std::to_string(im.n) + "," + std::to_string(im.nx) +
+                  "," + std::to_string(im.ny) + "," + (im.rows ? std::to_string(im.rows[0]) : std::string("-1")) + "]";
+         log("{\"ev\":\"images\",\"images\":[" + s + "]}");
++        geo_ = images;   // the conversation's pictures, all of them (set before each read): a save keeps their places, not rows
++        for (q4e::Image& im : geo_) im.rows = nullptr;
+     }
+ 
+     int rewind(int p) override {
+@@ -147,6 +149,61 @@ public:
  
      std::string info() const override { return "mock=1"; }
  
-+    // saved conversations: the toy's conversation is its tokens alone (ctx.bin and the manifest, as q4e writes them); the
-+    // fingerprint is Q4E_MOCK_FP (default mock-1) and the vocabulary, so a test can make a "different model"
++    // saved conversations: the toy's conversation is its tokens and its pictures' places (ctx.bin and the manifest, as q4e writes
++    // them); the fingerprint is Q4E_MOCK_FP (default mock-1) and the vocabulary, so a test can make a "different model"
 +    std::string state_fingerprint() const override {
 +        const char* f = std::getenv("Q4E_MOCK_FP");
 +        return std::string(f && *f ? f : "mock-1") + ":" + std::to_string(vocab_);
@@ -720,10 +856,10 @@ index 91b2de8..5e12d87 100644
 +        q4e::StateFile f = q4e::StateFile::create(d + "/ctx.bin");
 +        f.put(toks_.data(), toks_.size() * sizeof(int));
 +        f.finish();
-+        q4e::write_manifest(d + "/manifest", {{"format", "q4e-conv-1"}, {"fingerprint", state_fingerprint()}, {"kind", "live"},
-+                                              {"positions", std::to_string(toks_.size())},
-+                                              {"ctx.bin", std::to_string(f.bytes()) + " " + q4e::hex64(f.hash())}});
-+        log("{\"ev\":\"save\",\"positions\":" + std::to_string(toks_.size()) + "}");
++        q4e::write_manifest(d + "/manifest", {{"format", q4e::CONV_FORMAT}, {"fingerprint", state_fingerprint()}, {"kind", "live"},
++                                              {"positions", std::to_string(toks_.size())}, {"images", q4e::images_text(geo_)},
++                                              {"ctx.bin", std::to_string(f.bytes()) + " " + f.hash()}});
++        log("{\"ev\":\"save\",\"positions\":" + std::to_string(toks_.size()) + ",\"images\":\"" + q4e::images_text(geo_) + "\"}");
 +        return 1;
 +    }
 +    std::string restore_state(const std::string& from) override {
@@ -731,24 +867,26 @@ index 91b2de8..5e12d87 100644
 +        for (const std::string& d : q4e::state_convs(from)) {
 +            try {
 +                const q4e::Manifest m = q4e::read_manifest(d + "/manifest");
++                if (q4e::manifest_get(m, "format") != q4e::CONV_FORMAT) throw std::runtime_error("format " + q4e::manifest_get(m, "format"));
 +                if (q4e::manifest_get(m, "fingerprint") != state_fingerprint()) throw std::runtime_error("another model's");
 +                const long n = std::stol(q4e::manifest_get(m, "positions"));
 +                if (n < 1 || n > ctx_) throw std::runtime_error(std::to_string(n) + " positions");
 +                std::istringstream is(q4e::manifest_get(m, "ctx.bin"));
 +                unsigned long long bytes = 0;
 +                std::string hs;
-+                if (!(is >> bytes >> hs) || bytes != (unsigned long long) n * sizeof(int)) throw std::runtime_error("ctx.bin's size");
++                if (!(is >> bytes >> hs) || hs.size() != 64 || bytes != (unsigned long long) n * sizeof(int)) throw std::runtime_error("ctx.bin's size or SHA-256");
 +                if (q4e::StateFile::size_of(d + "/ctx.bin") != bytes) throw std::runtime_error("ctx.bin is truncated");
 +                std::vector<int> t((size_t) n);
 +                q4e::StateFile f = q4e::StateFile::open(d + "/ctx.bin");
 +                f.get(t.data(), t.size() * sizeof(int));
 +                f.finish();
-+                if (q4e::hex64(f.hash()) != hs) throw std::runtime_error("ctx.bin is damaged (its hash)");
-+                for (int x : t)
-+                    if (x < 0 || x >= vocab_) throw std::runtime_error("a token outside the vocabulary");
++                if (f.hash() != hs) throw std::runtime_error("ctx.bin is damaged or changed (its SHA-256)");
++                std::vector<q4e::Image> geo = q4e::images_parse(q4e::manifest_get(m, "images"), t, vocab_);
++                if (!geo.empty() && !vision_) throw std::runtime_error("it has pictures, and this engine was started without --vision");
 +                toks_ = std::move(t);
++                geo_ = std::move(geo);
 +                ++got;
-+                log("{\"ev\":\"restore\",\"positions\":" + std::to_string(n) + "}");
++                log("{\"ev\":\"restore\",\"positions\":" + std::to_string(n) + ",\"images\":\"" + q4e::images_text(geo_) + "\"}");
 +            } catch (const std::exception& ex) {
 +                ++refused;
 +                std::fprintf(stderr, "q4e-mock: ERROR: saved conversation %s REFUSED: %s\n", d.c_str(), ex.what());
@@ -760,7 +898,15 @@ index 91b2de8..5e12d87 100644
  private:
      struct Rule {
          std::vector<int> when, reply;
-@@ -221,6 +274,7 @@ int main(int argc, char** argv) {
+@@ -217,6 +274,7 @@ private:
+     const int ctx_, vocab_, window_, ckpt_, chunk_, chunk_ms_, token_ms_, miss_;
+     const float margin_;
+     const bool mtp_, vision_;
++    std::vector<q4e::Image> geo_;   // the conversation's pictures (no rows)
+     int eos_ = 248046;
+     long drafted_ = 0;
+     std::string script_path_, log_path_;
+@@ -232,6 +290,7 @@ int main(int argc, char** argv) {
      int code = 2;
      try {
          if (!q4e::wants_serve(argc, argv)) throw std::runtime_error("q4e-mock runs as --serve (with Strata's engine arguments)");
@@ -769,7 +915,7 @@ index 91b2de8..5e12d87 100644
          Mock m(a);
          std::fprintf(stderr, "q4e-mock: context %d, window %d, lookup %d, MTP %d\n", m.max_context(), m.max_window(), a.lookup, a.spec);
 diff --git a/engine-q4e/src/q4e_serve.cpp b/engine-q4e/src/q4e_serve.cpp
-index f5681c6..c8f2fc4 100644
+index b693d72..0d93911 100644
 --- a/engine-q4e/src/q4e_serve.cpp
 +++ b/engine-q4e/src/q4e_serve.cpp
 @@ -18,6 +18,14 @@
@@ -787,7 +933,7 @@ index f5681c6..c8f2fc4 100644
  namespace q4e {
  
  namespace {
-@@ -216,6 +224,7 @@ struct Input {
+@@ -287,6 +295,7 @@ struct Input {
          std::string line;
          while (std::getline(is, line)) {
              if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -795,7 +941,7 @@ index f5681c6..c8f2fc4 100644
              if (line == "STOP") {
                  std::lock_guard<std::mutex> lk(mu);
                  stop_upto = seq;
-@@ -266,6 +275,16 @@ struct Input {
+@@ -337,6 +346,16 @@ struct Input {
          std::lock_guard<std::mutex> lk(mu);
          return eof && lines.empty();
      }
@@ -812,7 +958,7 @@ index f5681c6..c8f2fc4 100644
      void begin(long n) {
          std::lock_guard<std::mutex> lk(mu);
          running = n;
-@@ -298,8 +317,306 @@ void say_once(const std::string& key, const std::string& what) {
+@@ -369,8 +388,494 @@ void say_once(const std::string& key, const std::string& what) {
      if (said.insert(key).second) std::fprintf(stderr, "q4e serve: %s\n", what.c_str());
  }
  
@@ -857,52 +1003,146 @@ index f5681c6..c8f2fc4 100644
 +std::shared_ptr<Input> g_term_input;
 +bool g_term_seen = false;
 +
- }  // namespace
- 
-+void Hash64::add(const void* p, size_t len) {
-+    auto word = [this](uint64_t w) {
-+        h ^= w * 0xC2B2AE3D27D4EB4Full;
-+        h = ((h << 31) | (h >> 33)) * 0x9E3779B97F4A7C15ull;
-+    };
-+    const uint8_t* b = (const uint8_t*) p;
-+    n += len;
-+    if (nt > 0) {   // the word an earlier add began (nt & 7: the compiler sees it inside tail)
-+        const size_t have = (size_t) (nt & 7), take = std::min(len, 8 - have);
-+        std::memcpy(tail + have, b, take);
-+        b += take, len -= take;
-+        nt = (int) (have + take);
-+        if (nt < 8) return;
-+        uint64_t w;
-+        std::memcpy(&w, tail, 8);
-+        word(w);
-+        nt = 0;
++}  // namespace
++
++namespace {
++
++constexpr uint32_t SHA_K[64] = {
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
++    0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
++    0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
++    0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
++    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
++    0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
++
++inline uint32_t rotr(uint32_t x, int r) { return (x >> r) | (x << (32 - r)); }
++
++void sha_block(uint32_t s[8], const uint8_t* p) {   // one 64-byte block into the state
++    uint32_t w[64];
++    for (int i = 0; i < 16; ++i)
++        w[i] = (uint32_t) p[4 * i] << 24 | (uint32_t) p[4 * i + 1] << 16 | (uint32_t) p[4 * i + 2] << 8 | (uint32_t) p[4 * i + 3];
++    for (int i = 16; i < 64; ++i) {
++        const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++        const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
 +    }
-+    for (; len >= 8; b += 8, len -= 8) {
-+        uint64_t w;
-+        std::memcpy(&w, b, 8);
-+        word(w);
++    uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
++    for (int i = 0; i < 64; ++i) {
++        const uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i];
++        const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
++        h = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
 +    }
-+    if (len > 0) {   // fewer than 8 left: the next add or value() finishes the word
-+        std::memcpy(tail, b, len);
-+        nt = (int) len;
-+    }
++    s[0] += a, s[1] += b, s[2] += c, s[3] += d, s[4] += e, s[5] += f, s[6] += g, s[7] += h;
 +}
 +
-+uint64_t Hash64::value() const {
-+    uint64_t x = h;
-+    if (nt > 0) {
-+        uint64_t w = 0;
-+        std::memcpy(&w, tail, (size_t) nt);
-+        x ^= w * 0xC2B2AE3D27D4EB4Full;
-+        x = ((x << 31) | (x >> 33)) * 0x9E3779B97F4A7C15ull;
++std::string to_hex(const uint8_t* b, size_t n) {
++    static const char* x = "0123456789abcdef";
++    std::string s(2 * n, '0');
++    for (size_t i = 0; i < n; ++i) s[2 * i] = x[b[i] >> 4], s[2 * i + 1] = x[b[i] & 15];
++    return s;
++}
++
++bool same_secret(const std::string& a, const std::string& b) {   // the same, in a time that does not tell where they differ
++    if (a.size() != b.size()) return false;
++    unsigned char d = 0;
++    for (size_t i = 0; i < a.size(); ++i) d |= (unsigned char) (a[i] ^ b[i]);
++    return d == 0;
++}
++
+ }  // namespace
+ 
++void Sha256::add(const void* p, size_t len) {
++    if (len == 0) return;
++    const uint8_t* b = (const uint8_t*) p;
++    size_t have = (size_t) (n & 63);   // bytes of a block an earlier add began, in buf
++    n += len;
++    if (have > 0) {
++        const size_t take = std::min(len, (size_t) 64 - have);
++        std::memcpy(buf + have, b, take);
++        b += take, len -= take, have += take;
++        if (have < 64) return;
++        sha_block(s, buf);
 +    }
-+    x ^= n;
-+    x ^= x >> 33;
-+    x *= 0xFF51AFD7ED558CCDull;
-+    x ^= x >> 33;
-+    x *= 0xC4CEB9FE1A85EC53ull;
-+    x ^= x >> 33;
-+    return x;
++    for (; len >= 64; b += 64, len -= 64) sha_block(s, b);
++    if (len > 0) std::memcpy(buf, b, len);
++}
++
++void Sha256::digest(uint8_t out[32]) const {
++    uint32_t st[8];
++    std::memcpy(st, s, sizeof st);
++    uint8_t last[128] = {};
++    const size_t have = (size_t) (n & 63), end = have + 9 <= 64 ? 64 : 128;
++    std::memcpy(last, buf, have);
++    last[have] = 0x80;
++    const uint64_t bits = n * 8;
++    for (int i = 0; i < 8; ++i) last[end - 1 - (size_t) i] = (uint8_t) (bits >> (8 * i));
++    for (size_t o = 0; o < end; o += 64) sha_block(st, last + o);
++    for (int i = 0; i < 8; ++i)
++        out[4 * i] = (uint8_t) (st[i] >> 24), out[4 * i + 1] = (uint8_t) (st[i] >> 16), out[4 * i + 2] = (uint8_t) (st[i] >> 8),
++                out[4 * i + 3] = (uint8_t) st[i];
++}
++
++std::string Sha256::hex() const {
++    uint8_t d[32];
++    digest(d);
++    return to_hex(d, 32);
++}
++
++std::string hmac_sha256_hex(const std::string& key, const std::string& msg) {   // RFC 2104
++    uint8_t k[64] = {};
++    if (key.size() > 64) {
++        Sha256 h;
++        h.add(key.data(), key.size());
++        h.digest(k);
++    } else if (!key.empty()) {
++        std::memcpy(k, key.data(), key.size());
++    }
++    uint8_t ip[64], op[64], inner[32];
++    for (int i = 0; i < 64; ++i) ip[i] = k[i] ^ 0x36, op[i] = k[i] ^ 0x5c;
++    Sha256 a;
++    a.add(ip, 64);
++    a.add(msg.data(), msg.size());
++    a.digest(inner);
++    Sha256 b;
++    b.add(op, 64);
++    b.add(inner, 32);
++    return b.hex();
++}
++
++const std::string& state_key() {
++    static const std::string key = [] {   // a throw leaves it unset: every later call throws again
++        const char* e = std::getenv("Q4E_STATE_KEY_FILE");
++        if (!e || !*e) return std::string();
++        const std::string path = e;
++        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++        if (fd < 0) throw std::runtime_error(errno_text("Q4E_STATE_KEY_FILE: cannot read", path));
++        struct stat st {};
++        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
++            ::close(fd);
++            throw std::runtime_error("Q4E_STATE_KEY_FILE: " + path + " is not a file");
++        }
++        if (st.st_mode & 077) {
++            ::close(fd);
++            throw std::runtime_error("Q4E_STATE_KEY_FILE: " + path + " may be read or written by others than its owner (chmod 600 it)");
++        }
++        std::string k;
++        char b[4096];
++        for (;;) {
++            const ssize_t r = ::read(fd, b, sizeof b);
++            if (r < 0 && errno == EINTR) continue;
++            if (r < 0) {
++                ::close(fd);
++                throw std::runtime_error(errno_text("Q4E_STATE_KEY_FILE: cannot read", path));
++            }
++            if (r == 0) break;
++            k.append(b, (size_t) r);
++            if (k.size() > (1u << 20)) break;
++        }
++        ::close(fd);
++        if (k.size() < 16) throw std::runtime_error("Q4E_STATE_KEY_FILE: " + path + " holds fewer than 16 bytes");
++        return k;
++    }();
++    return key;
 +}
 +
 +StateFile StateFile::create(const std::string& path) {
@@ -973,33 +1213,49 @@ index f5681c6..c8f2fc4 100644
 +    return (uint64_t) st.st_size;
 +}
 +
-+std::string hex64(uint64_t v) {
-+    char b[17];
-+    std::snprintf(b, sizeof b, "%016llx", (unsigned long long) v);
-+    return b;
-+}
-+
 +void write_manifest(const std::string& path, const Manifest& m) {
 +    std::string text;
 +    for (const auto& kv : m) {
-+        if (kv.first.empty() || kv.first.find_first_of("=\n") != std::string::npos || kv.second.find('\n') != std::string::npos)
++        if (kv.first.empty() || kv.first == "hmac" || kv.first.find_first_of("=\n") != std::string::npos ||
++            kv.second.find('\n') != std::string::npos)
 +            throw std::runtime_error("saved conversations: a manifest line that cannot be written: " + kv.first);
 +        text += kv.first + "=" + kv.second + "\n";
 +    }
++    const std::string& key = state_key();
++    if (!key.empty()) text += "hmac=" + hmac_sha256_hex(key, text) + "\n";   // over every line before it
 +    StateFile f = StateFile::create(path);
 +    f.put(text.data(), text.size());
 +    f.finish();
 +}
 +
-+Manifest read_manifest(const std::string& path) {
++Manifest read_manifest(const std::string& path, bool verify) {
 +    const uint64_t size = StateFile::size_of(path);
 +    if (size > (1u << 20)) throw std::runtime_error("saved conversations: " + path + " is too large for a manifest");
 +    std::string text((size_t) size, '\0');
 +    StateFile f = StateFile::open(path);
 +    f.get(&text[0], text.size());
 +    f.finish();
++    if (!text.empty() && text.back() != '\n') throw std::runtime_error("saved conversations: " + path + " is cut off");
++    // its hmac line, the last one when there is one: over every byte before it
++    std::string mac, body = text;
++    const size_t at = text.rfind("\nhmac=", text.size() - 1);
++    if (text.compare(0, 5, "hmac=") == 0) throw std::runtime_error("saved conversations: " + path + ": an hmac line first");
++    if (at != std::string::npos) {
++        if (text.find('\n', at + 1) != text.size() - 1) throw std::runtime_error("saved conversations: " + path + ": a line after its hmac line");
++        body = text.substr(0, at + 1);
++        mac = text.substr(at + 6, text.size() - at - 7);
++    }
++    if (verify) {
++        const std::string& key = state_key();
++        if (key.empty() && !mac.empty())
++            throw StateAuthError("saved conversations: " + path + " is signed (Q4E_STATE_KEY_FILE), and this engine has no key");
++        if (!key.empty() && mac.empty())
++            throw StateAuthError("saved conversations: " + path + " is not signed, and this engine's key (Q4E_STATE_KEY_FILE) asks for signed sets");
++        if (!key.empty() && !same_secret(mac, hmac_sha256_hex(key, body)))
++            throw StateAuthError("saved conversations: " + path + " is not signed with this engine's key (Q4E_STATE_KEY_FILE), or was changed");
++    }
 +    Manifest m;
-+    std::stringstream ss(text);
++    std::stringstream ss(body);
 +    for (std::string line; std::getline(ss, line);) {
 +        if (line.empty()) continue;
 +        const size_t eq = line.find('=');
@@ -1035,7 +1291,7 @@ index f5681c6..c8f2fc4 100644
 +
 +void state_commit(const std::string& dir, const std::string& fingerprint, int n) {
 +    const std::string tmp = dir + "/state.tmp", cur = dir + "/state", old = dir + "/state.old";
-+    Manifest idx{{"format", "q4e-state-1"}, {"fingerprint", fingerprint}, {"conversations", std::to_string(n)}};
++    Manifest idx{{"format", STATE_FORMAT}, {"fingerprint", fingerprint}, {"conversations", std::to_string(n)}};
 +    for (int i = 0; i < n; ++i) {
 +        char b[32];
 +        std::snprintf(b, sizeof b, "conv-%03d", i);
@@ -1053,6 +1309,45 @@ index f5681c6..c8f2fc4 100644
 +    sync_dir(dir);
 +}
 +
++std::string images_text(const std::vector<Image>& images) {
++    std::string s;
++    for (const Image& im : images)
++        s += (s.empty() ? "" : ",") + std::to_string(im.cell) + ":" + std::to_string(im.nx) + ":" + std::to_string(im.ny);
++    return s;
++}
++
++std::vector<Image> images_parse(const std::string& s, const std::vector<int>& toks, int vocab) {
++    std::vector<Image> v;
++    std::stringstream ss(s);
++    for (std::string t; std::getline(ss, t, ',');) {
++        long x[3];
++        const char* c = t.c_str();
++        for (int i = 0; i < 3; ++i) {
++            char* end = nullptr;
++            errno = 0;
++            x[i] = std::strtol(c, &end, 10);
++            if (end == c || errno || *end != (i < 2 ? ':' : '\0') || x[i] < (i ? 1 : 0) || x[i] > INT32_MAX)
++                throw std::runtime_error("images " + s + ": malformed");
++            c = end + 1;
++        }
++        if (x[1] * x[2] > (long) toks.size()) throw std::runtime_error("images " + s + ": a picture larger than the conversation");
++        Image im;
++        im.cell = (int) x[0], im.nx = (int) x[1], im.ny = (int) x[2], im.n = im.nx * im.ny;
++        const long end = v.empty() ? 0 : (long) v.back().cell + v.back().n;
++        if (im.cell < end || (long) im.cell + im.n > (long) toks.size()) throw std::runtime_error("images " + s + ": out of order or past the conversation");
++        v.push_back(im);
++    }
++    size_t i = 0;
++    for (size_t p = 0; p < toks.size(); ++p) {
++        while (i < v.size() && (long) p >= (long) v[i].cell + v[i].n) ++i;
++        const bool cell = i < v.size() && (long) p >= v[i].cell;
++        if (cell ? toks[p] < IMAGE_TOK : (toks[p] < 0 || toks[p] >= vocab))
++            throw std::runtime_error("ctx.bin holds token " + std::to_string(toks[p]) + " at " + std::to_string(p) +
++                                     (cell ? ", in a picture's cells" : ", outside the vocabulary"));
++    }
++    return v;
++}
++
 +std::string state_find(const std::string& dir) {
 +    for (const char* s : {"/state", "/state.old"})
 +        if (exists(dir + s + "/index")) return dir + s;
@@ -1067,10 +1362,49 @@ index f5681c6..c8f2fc4 100644
 +    return d;
 +}
 +
++namespace {
++// the version of a format string of ours ("q4e-state-N" -> N), 0: not one of ours
++int state_format_version(const std::string& f) {
++    const std::string p = "q4e-state-";
++    if (f.compare(0, p.size(), p) != 0 || f.size() == p.size() || f.size() > p.size() + 6) return 0;
++    for (size_t i = p.size(); i < f.size(); ++i)
++        if (f[i] < '0' || f[i] > '9') return 0;
++    return std::atoi(f.c_str() + p.size());
++}
++}  // namespace
++
 +Manifest state_index(const std::string& set) {
-+    Manifest m = read_manifest(set + "/index");
-+    if (manifest_get(m, "format") != "q4e-state-1") throw std::runtime_error("saved conversations: " + set + ": format " + manifest_get(m, "format") + ", not q4e-state-1");
-+    return m;
++    // the format before the signature: a set of an older engine is told apart from one signed with another key
++    const Manifest raw = read_manifest(set + "/index", false);
++    const std::string fmt = manifest_get(raw, "format");
++    if (fmt != STATE_FORMAT) {
++        const int v = state_format_version(fmt), here = state_format_version(STATE_FORMAT);
++        throw std::runtime_error("saved conversations: " + set + ": format " + fmt + ", not " + STATE_FORMAT +
++                                 (v > 0 && v < here ? " (an older engine's: it cannot come back; the next save replaces it)" : ""));
++    }
++    return read_manifest(set + "/index");
++}
++
++std::string state_replace_refusal(const std::string& set, const std::string& fp) {
++    std::string fmt, saved;
++    try {
++        const Manifest m = read_manifest(set + "/index", false);
++        fmt = manifest_get(m, "format");
++        if (fmt == STATE_FORMAT) saved = manifest_get(m, "fingerprint");
++    } catch (const std::exception&) {   // a damaged index: the set can never come back, so it may go
++        return "";
++    }
++    const int v = state_format_version(fmt), here = state_format_version(STATE_FORMAT);
++    if (v > 0 && v < here) {
++        std::fprintf(stderr, "q4e serve: %s is of the older format %s (it cannot come back): the save replaces it\n", set.c_str(), fmt.c_str());
++        return "";
++    }
++    if (fmt != STATE_FORMAT)
++        return set + " holds saved conversations of format " + fmt + ", which this engine does not read: not written over";
++    if (saved != fp)
++        return set + " holds conversations saved by another model or engine layout (" + saved + "; this one " + fp +
++               "): not written over. Give each model its own folder";
++    return "";   // this model's: the save replaces it (signed or not, with this key or another: it is this model's set either way)
 +}
 +
 +std::vector<std::string> state_convs(const std::string& set) {
@@ -1119,15 +1453,15 @@ index f5681c6..c8f2fc4 100644
  bool wants_serve(int argc, char** argv) {
      for (int i = 1; i < argc; ++i)
          if (std::strcmp(argv[i], "--serve") == 0) return true;
-@@ -328,6 +645,7 @@ ServeArgs parse_serve_args(int argc, char** argv) {
-         else if (k == "--draft-vocab") a.draft_vocab = val();
+@@ -400,6 +905,7 @@ ServeArgs parse_serve_args(int argc, char** argv) {
          else if (k == "--conversation-cache-mib") a.cache_mib = num(val());
          else if (k == "--batch") a.batch = num(val());
+         else if (k == "--vision") a.vision = true;
 +        else if (k == "--restore") a.restore = val();
          else if (k == "--layer-split") val();   // Strata's layer split: q4e splits every layer across the cards
          else throw std::runtime_error("unknown argument " + k);
      }
-@@ -571,6 +889,70 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
+@@ -652,6 +1158,71 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
      Output o{out, {}};
      auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
      std::thread([inp, &in] { inp->run(in); }).detach();
@@ -1138,6 +1472,14 @@ index f5681c6..c8f2fc4 100644
 +    // ---- saved conversations: the set in --restore's folder (else Q4E_STATE_DIR's) before READY; SAVE / SAVEALL; QUIT, the end of
 +    // stdin and SIGTERM save into Q4E_STATE_DIR when it is set
 +    {
++        if (const char* kf = std::getenv("Q4E_STATE_KEY_FILE"); kf && *kf) {
++            try {
++                state_key();
++                std::fprintf(stderr, "q4e serve: saved conversations are signed and checked with the key in %s\n", kf);
++            } catch (const std::exception& ex) {
++                std::fprintf(stderr, "q4e serve: ERROR: %s: no conversations are saved or restored\n", ex.what());
++            }
++        }
 +        const std::string dir = !a.restore.empty() ? a.restore : state_dir_env();
 +        if (!dir.empty()) {
 +            const auto t0 = Clock::now();
@@ -1164,16 +1506,9 @@ index f5681c6..c8f2fc4 100644
 +        const auto t0 = Clock::now();
 +        const std::string fp = e.state_fingerprint();
 +        if (fp.empty()) throw std::runtime_error("this engine does not save conversations");
-+        if (const std::string set = state_find(dir); !set.empty()) {
-+            std::string saved;
-+            try {
-+                saved = manifest_get(state_index(set), "fingerprint");
-+            } catch (const std::exception&) {   // a damaged index: the set can never come back, so it may go
-+            }
-+            if (!saved.empty() && saved != fp)
-+                throw std::runtime_error(dir + " holds conversations saved by another model or engine layout (" + saved + "; this one " + fp +
-+                                         "): not written over. Give each model its own folder");
-+        }
++        state_key();   // a key file that cannot be used: no save (it throws), before anything is written
++        if (const std::string set = state_find(dir); !set.empty())
++            if (const std::string no = state_replace_refusal(set, fp); !no.empty()) throw std::runtime_error(no);
 +        const std::string tmp = state_begin(dir);
 +        const int n = e.save_state(tmp, slot);
 +        if (auto_ && n == 0) {
@@ -1198,7 +1533,7 @@ index f5681c6..c8f2fc4 100644
      const DraftHook drafts = default_drafts(e, a);
      const int nbatch = e.batch_slots();
      // drafts in the batch slots' windows (Q4E_BATCH_DRAFTS=0: one token a slot, as before 6 Dec)
-@@ -881,7 +1263,10 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
+@@ -963,7 +1534,10 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
          // requests first; the decoding slots' window when none is waiting
          const bool busy = any_decoding();
          if (!inp->next(line, seq, !busy)) {
@@ -1210,7 +1545,7 @@ index f5681c6..c8f2fc4 100644
              try {
                  decode_step();
              } catch (const std::exception& ex) {
-@@ -892,8 +1277,43 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
+@@ -974,8 +1548,43 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
              continue;
          }
          if (line.empty()) continue;
@@ -1256,7 +1591,7 @@ index f5681c6..c8f2fc4 100644
              o.say("ERR VRAM: q4e has no elastic expert cache");
              continue;
 diff --git a/engine-q4e/src/q4e_serve.hpp b/engine-q4e/src/q4e_serve.hpp
-index 3c245d4..ce0f20e 100644
+index 7bfa2e5..d8ae92a 100644
 --- a/engine-q4e/src/q4e_serve.hpp
 +++ b/engine-q4e/src/q4e_serve.hpp
 @@ -6,6 +6,10 @@
@@ -1270,15 +1605,7 @@ index 3c245d4..ce0f20e 100644
  // Out: INFO ..., READY <max_ctx> stop at start; for a request RESUME <reused>, PP <read> <total> <ms> <tok/s> while the
  // prompt is read, T <id> per token, then DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
  // <drafts_accepted> <drafts_offered> <reused>, or ERR <why> (a request the engine refused; after a failure inside the
-@@ -20,6 +24,7 @@
- #include <functional>
- #include <iostream>
- #include <optional>
-+#include <stdexcept>
- #include <string>
- #include <utility>
- #include <vector>
-@@ -110,7 +115,80 @@ public:
+@@ -133,7 +137,105 @@ public:
          (void) T, (void) n, (void) mtp;
          return 0.0;
      }
@@ -1305,14 +1632,30 @@ index 3c245d4..ce0f20e 100644
 +// (the conversations' subfolders) and a subfolder conv-NNN a conversation (its `manifest` of key=value lines and its files).
 +// A save writes DIR/state.tmp, then swaps it in (DIR/state.old for the moment between the two renames), so a save cut off part
 +// way leaves the set before it whole
-+struct Hash64 {   // a 64-bit hash of a byte stream (a saved file's check against a truncated or damaged copy, not security)
-+    uint64_t h = 0x9E3779B97F4A7C15ull, n = 0;
-+    uint8_t tail[8] = {};
-+    int nt = 0;
++// The formats: a set's index and a conversation's manifest (-2: SHA-256 hashes, pictures). A set of an older format can never
++// come back, so a save may replace it; one of another model or engine layout is never written over
++constexpr const char* STATE_FORMAT = "q4e-state-2";
++constexpr const char* CONV_FORMAT = "q4e-conv-2";
++// SHA-256 (FIPS 180-4) of a byte stream: a saved file's hash, the fingerprint. Alone it finds a damaged or truncated file; with
++// Q4E_STATE_KEY_FILE every index and manifest also carries an HMAC-SHA-256 under that key, so a set nobody with the key wrote
++// is refused (without one, whoever can write the folder can write a set that comes back: keep it the engine user's alone)
++struct Sha256 {
++    uint32_t s[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
++    uint8_t buf[64] = {};
++    uint64_t n = 0;   // bytes so far
 +    void add(const void* p, size_t len);
-+    uint64_t value() const;
++    void digest(uint8_t out[32]) const;   // of the bytes so far (the stream can go on)
++    std::string hex() const;              // 64 lowercase hex digits
 +};
-+// a saved file written or read in parts, every byte through its Hash64; errors throw (with the path and errno's reason)
++std::string hmac_sha256_hex(const std::string& key, const std::string& msg);
++// the key of Q4E_STATE_KEY_FILE ("" when unset); throws when the file cannot be read, holds fewer than 16 bytes, or others than
++// its owner may read or write it (read once)
++const std::string& state_key();
++// an index or manifest whose HMAC is missing, is not this key's, or is there without a key here
++struct StateAuthError : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++// a saved file written or read in parts, every byte through its SHA-256; errors throw (with the path and errno's reason)
 +class StateFile {
 +public:
 +    static StateFile create(const std::string& path);
@@ -1325,7 +1668,7 @@ index 3c245d4..ce0f20e 100644
 +    void get(void* p, size_t n);   // exactly n bytes, or throws (a short file)
 +    void finish();                 // written: flushed to the disk and closed; read: closed, and throws if bytes are left over
 +    uint64_t bytes() const { return bytes_; }
-+    uint64_t hash() const { return h_.value(); }
++    std::string hash() const { return h_.hex(); }
 +    const std::string& path() const { return path_; }
 +    // the file's size on disk
 +    static uint64_t size_of(const std::string& path);
@@ -1335,13 +1678,14 @@ index 3c245d4..ce0f20e 100644
 +    std::string path_;
 +    bool writing_ = false;
 +    uint64_t bytes_ = 0;
-+    Hash64 h_;
++    Sha256 h_;
  };
 +using Manifest = std::vector<std::pair<std::string, std::string>>;   // key=value lines, in order
++// written with an hmac= line last when state_key() has a key
 +void write_manifest(const std::string& path, const Manifest& m);
-+Manifest read_manifest(const std::string& path);                     // throws on a missing or malformed file
++// throws on a missing or malformed file, and (verify) StateAuthError when its HMAC is not state_key()'s; the hmac line is left out
++Manifest read_manifest(const std::string& path, bool verify = true);
 +const std::string& manifest_get(const Manifest& m, const std::string& key);   // throws when the key is missing
-+std::string hex64(uint64_t v);
 +// the saved set's folder for SAVE / SAVEALL without one: Q4E_STATE_DIR, else "q4e-state" (in the working folder)
 +std::string state_dir_default();
 +// Q4E_STATE_DIR when it is set (not empty): QUIT, the end of stdin and SIGTERM save there
@@ -1349,9 +1693,17 @@ index 3c245d4..ce0f20e 100644
 +std::string state_begin(const std::string& dir);   // DIR/state.tmp, made empty -> its path
 +// DIR/state.tmp gets its index (the fingerprint, the n conversations conv-000 ..) and becomes DIR/state
 +void state_commit(const std::string& dir, const std::string& fingerprint, int n);
++// a conversation's pictures in its manifest: "cell:nx:ny" each (its n = nx * ny cells from cell), commas between ("": none)
++std::string images_text(const std::vector<Image>& images);
++// ... back (rows null), checked against its tokens: in order, inside it, each picture's cells image cells (ids at or above
++// IMAGE_TOK) and every other token in [0, vocab). Throws when they do not fit
++std::vector<Image> images_parse(const std::string& s, const std::vector<int>& toks, int vocab);
 +std::string state_find(const std::string& dir);    // DIR/state, else DIR/state.old (a save cut off between its renames), else ""
 +std::string conv_dir(const std::string& into, int i);   // into/conv-NNN, made
 +Manifest state_index(const std::string& set);      // the set's index (format, fingerprint, conversations, conv lines); throws
++// whether a save into the folder whose set is `set` may replace it, for an engine of fingerprint fp: "" yes (the same model and
++// layout, an older format, or an index too damaged to ever come back), else why not
++std::string state_replace_refusal(const std::string& set, const std::string& fp);
 +std::vector<std::string> state_convs(const std::string& set);   // the subfolders the set's index names, in order
 +// SIGTERM: blocked in every thread (call first in main, before any thread starts) and taken by a thread of its own, which asks
 +// the serving loop to save (Q4E_STATE_DIR) and end; before the loop runs (the model loading) the process ends at once (143)
@@ -1359,14 +1711,11 @@ index 3c245d4..ce0f20e 100644
  
  // Strata's engine arguments (the config's "args", after --serve)
  struct ServeArgs {
-@@ -120,6 +198,7 @@ struct ServeArgs {
-     int lookup = 0;    // --lookup: prompt-lookup drafts a window (0: none)
+@@ -144,6 +246,7 @@ struct ServeArgs {
      int batch = 1;
      long cache_mib = 0;
+     bool vision = false;   // --vision: GENI requests (pictures as strata-vision's embeddings)
 +    std::string restore;   // --restore DIR: the saved set in DIR comes back before the first request (else Q4E_STATE_DIR's)
  };
  ServeArgs parse_serve_args(int argc, char** argv);
  bool wants_serve(int argc, char** argv);   // --serve among the arguments
--- 
-2.43.0
-

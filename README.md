@@ -51,11 +51,12 @@ switcher's own :9000, never expose beyond the LAN):
 
 ## q4e conversation persistence (engine patch)
 
-q4e can save its conversations (tokens, K/V, recurrent states, checkpoints)
-to a folder and restore them on restart, so a model switched back in reads
-only each conversation's new tokens. The engine change is carried here as
-`patches/q4e-kv-persistence.patch` (against `Scream-P100` at `20e8f0b`); apply
-it **once per deployment** on infer-p100 and rebuild:
+q4e can save its conversations (tokens, K/V, recurrent states, checkpoints,
+pictures' places) to a folder and restore them on restart, so a model switched
+back in reads only each conversation's new tokens. The engine change is carried
+here as `patches/q4e-kv-persistence.patch`, a diff against `Megla123/Scream-P100`
+at `bdb2f60` (two commits on infer-p100: `b25134c`, `5329cab`). Apply it **once
+per deployment** on a checkout at `bdb2f60` and rebuild:
 
 ```bash
 bash scripts/patch-q4e-kv-persistence.sh --build
@@ -70,16 +71,38 @@ Engine interface:
 - `--restore <dir>` restores from another folder; `SAVEALL [DIR]` and
   `SAVE <slot> [DIR]` save on demand (reply `SAVED <n> <ms>`).
 - An empty or absent folder is a clean start.
+- Integrity: every file's size and SHA-256 is in its manifest (64 hex digits)
+  and checked before any state is touched. Formats `q4e-state-2` /
+  `q4e-conv-2`: a set of the older format (`-1`, the first patch) is refused
+  on restore and replaced by the next save (logged); a format the engine does
+  not know is never written over.
+- Tamper protection is opt-in: `Q4E_STATE_KEY_FILE=<file>` (at least 16
+  bytes, mode 600) makes every index and manifest carry an HMAC-SHA-256 under
+  that key, and a set without it, with another key's, or changed since is
+  refused. Without a key, SHA-256 only catches damage: whoever can write the
+  state folder can write a set that comes back, so keep the folder the engine
+  user's alone (0700).
+- Pictures: a conversation's pictures are kept as their places
+  (`images=cell:nx:ny,...` in its manifest; their K/V is saved with the
+  rest). One with pictures is refused by an engine started without `--vision`.
 
-Sizes: about 30 KB a position plus about 66 MB a conversation; on infer-p100
-two ~6k-token conversations saved (683 MB) in 2.0 s and restored in 1.1 s.
-Strata gives the engine 20 s after `QUIT` before SIGTERM; a killed save
-leaves the previous set intact.
+Sizes and times on infer-p100: about 30 KB a position plus about 66 MB a
+conversation; two ~6k-token conversations (683 MB) saved in 4.5 s and
+restored in 3.7 s (SHA-256 at ~150 MB/s on this CPU; the first patch's
+64-bit hash took 2.0 s / 1.1 s).
 
-The switcher does not set `Q4E_STATE_DIR` yet (orchestration is a separate
-change). `tests/q4e-persistence/` holds the GPU round-trip used to verify the
-patch (`gpu_roundtrip.py run1..run5|compare WORK`; `make_model_b.py` makes the
-one-weight-changed model for the refusal check).
+Shutdown budget: the switcher's SIGTERM reaches the whole process group, so
+the engine starts saving at once; Strata's own `QUIT` follows and, 20 s
+later, a second SIGTERM, which ends the engine immediately. So a save has
+~20 s (about 3 GB, roughly 90k saved positions in total at the speed above);
+one cut off leaves the previous set intact.
+
+`tests/q4e-persistence/` holds the checks used to verify the patch:
+`gpu_roundtrip.py run1|run2|run3|run5|compare WORK` (with `Q4E_TEST_DATA` the
+setup folder: same continuation greedy and sampled, only the delta read,
+parked and checkpoint restores, another model refused) and `pics_e2e.py WORK`
+(a picture conversation through Strata's server, saved and restored);
+`make_model_b.py` makes a one-weight-changed model.
 
 ## Persistent service (systemd user unit)
 

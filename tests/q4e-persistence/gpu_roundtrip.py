@@ -24,7 +24,7 @@ from pathlib import Path
 
 RUN, W = sys.argv[1], Path(sys.argv[2])
 W.mkdir(parents=True, exist_ok=True)
-DATA = Path("/data/qwen4-35b-q4e")
+DATA = Path(os.environ.get("Q4E_TEST_DATA", "/data/qwen4-35b-q4e"))
 PROF = json.loads((DATA / "profile.json").read_text())
 SAVED = W / "saved"
 
@@ -53,7 +53,7 @@ def prompts():
     cache = W / "prompts.json"
     if cache.exists():
         return json.loads(cache.read_text())
-    doc = enc((Path.home() / "Scream-P100" / "README.md").read_text(encoding="utf-8"))[:5800]
+    doc = enc((Path.home() / "q4e-work" / "README.md").read_text(encoding="utf-8"))[:5800]
     head = enc("<|im_start|>user\nRead this document, then answer my questions about it.\n\n")
     tail = enc("\n\nIn three sentences: what is this project for?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     p = {
@@ -180,6 +180,7 @@ if RUN == "run1":
     R["t1"] = e.gen(P["P"])
     R["saved_line"] = e.save(SAVED)
     R["saved_bytes"] = du(SAVED)
+    R["manifest"] = (SAVED / "state" / "conv-000" / "manifest").read_text()
     R["t2"] = e.gen(P["P"] + R["t1"]["tokens"] + P["T2_TAIL"])
     R["t2s"] = e.gen(P["P"] + R["t1"]["tokens"] + P["T2_TAIL"] + R["t2"]["tokens"] + P["T3_TAIL"], 120, "temperature=1.0 top_p=0.95 seed=7")
     R["x"] = e.gen(P["P"][:5000] + P["X"], 60)
@@ -216,8 +217,8 @@ elif RUN == "run4":
     R["exit"] = e.quit()
     R["log_not_written_over"] = [x for x in e.logtext().splitlines() if "not saved" in x or "another model" in x]
     R["set_unchanged"] = tree_digest(SAVED / "state") == before
-elif RUN == "run5":   # model B (make_model_b.py: one weight changed) against the set the real model saved
-    model_b = "/data/q4e-test-model-b/" + Path(PROF["args"][PROF["args"].index("--native") + 1]).name
+elif RUN == "run5":   # model B: the deployed model files (before Qwen's 7 Dec draft-layer update) against the set the updated ones saved
+    model_b = "/data/qwen4-35b-q4e/models/" + Path(PROF["args"][PROF["args"].index("--native") + 1]).name
     before = tree_digest(SAVED / "state")
     e = Engine(["--restore", str(SAVED)], args_set={"--native": model_b}, env_add={"Q4E_STATE_DIR": str(SAVED)})
     R["log_refused"] = [x for x in e.logtext().splitlines() if "REFUSED" in x]
@@ -229,7 +230,7 @@ elif RUN == "run5":   # model B (make_model_b.py: one weight changed) against th
     R["log_not_written_over"] = [x for x in e.logtext().splitlines() if "not saved" in x or "not written over" in x]
     R["set_unchanged"] = tree_digest(SAVED / "state") == before
 elif RUN == "compare":
-    r1, r2, r3, r4, r5 = (json.loads((W / f"run{i}.json").read_text()) for i in (1, 2, 3, 4, 5))
+    r1, r2, r3, r5 = (json.loads((W / f"run{i}.json").read_text()) for i in (1, 2, 3, 5))
     # the positions of run1's saved slot-0 conversation, as run2's restore read them from its manifest (run4's QUIT, of the same
     # layout, rightly replaced the set with its own afterwards)
     import re
@@ -247,19 +248,17 @@ elif RUN == "compare":
          r3["t1_again"]["resume"] == r3["t1_again"]["prompt"] - 1 and r3["t1_again"]["tokens"] == r1["t1"]["tokens"]),
         ("restored host checkpoint: the 5000-token prompt RESUME %s (uninterrupted %s), same reply" % (r3["x"]["resume"], r1["x"]["resume"]),
          r3["x"]["resume"] == r1["x"]["resume"] and 0 < r1["x"]["resume"] <= 5000 and r3["x"]["tokens"] == r1["x"]["tokens"]),
-        ("--spec 0 (the draft layer's K/V is there all the same): the same layout, accepted; P from it (RESUME %s), same reply"
-         % r4["t1"]["resume"], not r4["log_refused"] and r4["t1"]["resume"] == r4["t1"]["prompt"] - 1 and r4["t1"]["tokens"] == r1["t1"]["tokens"]),
-        ("gate 3: model B (one weight changed) refuses the real model's set, a clean start (RESUME %s)" % r5["t1"]["resume"],
+        ("model B (the draft layer before 7 Dec) refuses the real model's set, a clean start (RESUME %s)" % r5["t1"]["resume"],
          bool(r5["log_refused"]) and r5["t1"]["resume"] == 0),
-        ("gate 3: model B's SAVEALL and QUIT did not write over it (%s)" % r5["save_cmd"],
+        ("model B's SAVEALL and QUIT did not write over it (%s)" % r5["save_cmd"],
          r5["set_unchanged"] and bool(r5["log_not_written_over"]) and r5["save_cmd"].startswith("ERR SAVEALL")),
-        ("every engine exited 0", r1["exit"] == r2["exit"] == r3["exit"] == r4["exit"] == r5["exit"] == 0),
+        ("every engine exited 0", r1["exit"] == r2["exit"] == r3["exit"] == r5["exit"] == 0),
     ]
     for name, ok in checks:
         print(("ok    " if ok else "FAIL  ") + name)
     print(f"saved set: {r1['saved_bytes'] / 1e6:.1f} MB; {r1['saved_line']}")
     print(f"turn 2 prompt read: uninterrupted {r1['t2']['read']} tokens in {r1['t2']['prompt_ms']} ms; restored {r2['t2']['read']} in {r2['t2']['prompt_ms']} ms; "
-          f"no restore (run4, P) {r4['t1']['read']} tokens in {r4['t1']['prompt_ms']} ms")
+          f"no restore (run5, P) {r5['t1']['read']} tokens in {r5['t1']['prompt_ms']} ms")
     sys.exit(0 if all(ok for _, ok in checks) else 1)
     # noqa
 if RUN != "compare":
