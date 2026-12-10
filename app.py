@@ -6,7 +6,7 @@ current one, waits for its port to free, starts the target, and polls
 /health until ready or the model's timeout.
 
 Process handling (spec-critical subtlety):
-  * inkling2 / flashnext are launched with setsid (new session / own process
+  * q4e / flashnext are launched with setsid (new session / own process
     process group) so they survive the app restarting; stop = killpg of the tracked
     process group (SIGTERM, then SIGKILL after a grace). NEVER string
     matching (no pattern-search process killing anywhere).
@@ -52,6 +52,17 @@ MODELS = {
         "load_timeout_s": 360,
         "ctx": "768k",
         "model": "qwen4-35b-a3b-ud-q4_k_xl",
+        # Conversation persistence (msw-09). The q4e engine saves its
+        # per-conversation state (tokens, K/V, recurrent states) into
+        # Q4E_STATE_DIR when it takes SIGTERM, and restores it when it starts
+        # again — so switching away and back prefills only the tokens added in
+        # between, instead of the whole context. Only this engine saves;
+        # qwen27b and flashnext have no state_dir and are unchanged.
+        "state_dir": str(Path.home() / ".model-switcher" / "state" / "q4e"),
+        # 5s is not enough for a 768k-context conversation to reach the disk:
+        # the engine needs the whole grace to write before stop() escalates to
+        # SIGKILL (which would lose the save it was in the middle of).
+        "stop_grace_s": 30,
     },
     "flashnext": {
         "name": "Flash-Next (UD-Q4_K_XL)",
@@ -193,7 +204,12 @@ class ModelManager:
         if proc is None:
             return True  # not launched by us / already stopped
         # Signal the WHOLE tracked process group (setsid => pgid == pid).
-        for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        # The SIGTERM grace is per-model: a process-group engine that has to
+        # write its conversation state before exiting (q4e) declares the time
+        # it needs, and everything else keeps the original 5s. SIGKILL stays
+        # at 5s — it is the last resort, not a second wait.
+        for sig, grace in ((signal.SIGTERM, spec.get("stop_grace_s", 5)),
+                           (signal.SIGKILL, 5)):
             try:
                 os.killpg(os.getpgid(proc.pid), sig)
             except (ProcessLookupError, PermissionError):
@@ -211,12 +227,20 @@ class ModelManager:
         if spec["kind"] == "systemd":
             result = subprocess.run(spec["start"], capture_output=True, text=True)
             return result.returncode == 0
+        # The child's environment: a COPY, so a model's own variables (the
+        # q4e engine's Q4E_STATE_DIR) never leak into this process or into a
+        # sibling model. A model without a state_dir gets the plain inherited
+        # environment, unchanged.
+        env = dict(os.environ)
+        if spec.get("state_dir"):
+            env["Q4E_STATE_DIR"] = spec["state_dir"]
         proc = subprocess.Popen(
             spec["start"],
             cwd=spec.get("cwd"),
             stdout=open(self._log_path(model_id), "ab"),
             stderr=subprocess.STDOUT,
             start_new_session=True,  # setsid: own session/process group
+            env=env,
         )
         self._procs[model_id] = proc
         return True
