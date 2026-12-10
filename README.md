@@ -49,6 +49,38 @@ switcher's own :9000, never expose beyond the LAN):
   script lives in this repo; the patched `run.sh` itself stays on the box
   (third-party fork).
 
+## q4e conversation persistence (engine patch)
+
+q4e can save its conversations (tokens, K/V, recurrent states, checkpoints)
+to a folder and restore them on restart, so a model switched back in reads
+only each conversation's new tokens. The engine change is carried here as
+`patches/q4e-kv-persistence.patch` (against `Scream-P100` at `20e8f0b`); apply
+it **once per deployment** on infer-p100 and rebuild:
+
+```bash
+bash scripts/patch-q4e-kv-persistence.sh --build
+```
+
+Engine interface:
+
+- `Q4E_STATE_DIR=<dir>` in the engine's environment: `QUIT`, the end of stdin
+  and SIGTERM save there before exit, and startup restores from it. Give
+  each model its own folder: a set saved by another model or engine layout is
+  refused with an `ERROR` line (a clean start) and is never written over.
+- `--restore <dir>` restores from another folder; `SAVEALL [DIR]` and
+  `SAVE <slot> [DIR]` save on demand (reply `SAVED <n> <ms>`).
+- An empty or absent folder is a clean start.
+
+Sizes: about 30 KB a position plus about 66 MB a conversation; on infer-p100
+two ~6k-token conversations saved (683 MB) in 2.0 s and restored in 1.1 s.
+Strata gives the engine 20 s after `QUIT` before SIGTERM; a killed save
+leaves the previous set intact.
+
+The switcher does not set `Q4E_STATE_DIR` yet (orchestration is a separate
+change). `tests/q4e-persistence/` holds the GPU round-trip used to verify the
+patch (`gpu_roundtrip.py run1..run5|compare WORK`; `make_model_b.py` makes the
+one-weight-changed model for the refusal check).
+
 ## Persistent service (systemd user unit)
 
 The switcher runs as a persistent user unit (not a transient
