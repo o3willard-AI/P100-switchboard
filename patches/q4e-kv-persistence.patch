@@ -1,0 +1,1372 @@
+From b475a163735c9ba00453e18556ccc3f93995d2a5 Mon Sep 17 00:00:00 2001
+From: o3willard-AI <196494137+o3willard-AI@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:00:25 +0000
+Subject: [PATCH] q4e: save and restore conversations across a restart (SAVEALL
+ / SAVE, --restore, Q4E_STATE_DIR)
+
+A restarted engine no longer reads every conversation again: it saves each conversation's tokens,
+K/V, recurrent states and checkpoints to a folder, and a restart restores them, so the next prompt
+of a conversation reads only its new tokens.
+
+- SAVEALL [DIR] saves every slot and parked conversation; SAVE <slot> [DIR] one slot. Both reply
+  SAVED <n> <ms>. With Q4E_STATE_DIR set, QUIT, the end of stdin and SIGTERM save there before exit.
+- --restore DIR (or Q4E_STATE_DIR) restores at startup, before INFO: slot 0's conversation goes back
+  into slot 0, the others into the park pool. An empty or absent folder is a clean start.
+- Each set carries a fingerprint of the model and the engine's state layout; a set from another model
+  or layout is refused with an ERROR line (a clean start) and is never written over.
+- Saves are atomic (state.tmp, then renamed); every file's size and hash is checked before any state
+  is touched, and a damaged conversation is refused on its own.
+- The mock saves and restores tokens; test_protocol.py has 7 new tests.
+
+Checked on two P100 with the 768k profile: a restored engine continues exactly as an uninterrupted
+one (200 greedy tokens and a seeded sampled turn, identical), reading only the new tokens (RESUME 6010
+of 6035); a set saved by a model with one changed weight is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine-q4e/serve/test_protocol.py | 190 ++++++++++++-
+ engine-q4e/src/gguf_min.hpp       |   1 +
+ engine-q4e/src/q4e.cu             | 405 ++++++++++++++++++++++++++++
+ engine-q4e/src/q4e_mock.cpp       |  54 ++++
+ engine-q4e/src/q4e_serve.cpp      | 424 +++++++++++++++++++++++++++++-
+ engine-q4e/src/q4e_serve.hpp      |  79 ++++++
+ 6 files changed, 1150 insertions(+), 3 deletions(-)
+ mode change 100644 => 100755 engine-q4e/serve/test_protocol.py
+
+diff --git a/engine-q4e/serve/test_protocol.py b/engine-q4e/serve/test_protocol.py
+old mode 100644
+new mode 100755
+index 4693867..63d4bf4
+--- a/engine-q4e/serve/test_protocol.py
++++ b/engine-q4e/serve/test_protocol.py
+@@ -4,10 +4,13 @@
+ Each test starts the mock with its own settings and talks to it on stdin/stdout as Strata's server does: the handshake,
+ greedy replies, max_new, drafts (prompt lookup, the draft layer) that leave the reply unchanged, sampling with a seed (the
+ same with and without drafts), logit_bias, the conversation reuse (RESUME) through the recurrent states' copies, STOP while
+-writing and while reading, a STOP that came before a request line, refused lines, QUIT and the end of stdin.
++writing and while reading, a STOP that came before a request line, refused lines, QUIT and the end of stdin; saved
++conversations (SAVE, SAVEALL, --restore, Q4E_STATE_DIR with QUIT / the end of stdin / SIGTERM, another model's set refused
++and never written over, damaged files refused, no set: a clean start).
+ Plain Python 3, no packages. MOCK defaults to engine-q4e/build/q4e-mock (serve/build_mock.sh builds it)."""
+ import os
+ import queue
++import signal
+ import subprocess
+ import sys
+ import tempfile
+@@ -272,6 +275,191 @@ def quit_and_end_of_input():
+     assert [x.split()[5] for x in lines[:-1] if x.startswith("DONE")] == ["stop", "length"], lines
+ 
+ 
++# ---- saved conversations (SAVE, SAVEALL, QUIT / SIGTERM / the end of stdin with Q4E_STATE_DIR, --restore)
++def err_mark():
++    p = TMP / "engine.err"
++    return p.stat().st_size if p.exists() else 0
++
++
++def err_since(mark):
++    """the engines' stderr written since mark (its size before)"""
++    with open(TMP / "engine.err") as f:
++        f.seek(mark)
++        return f.read()
++
++
++def saved_positions(set_dir):
++    """the positions of the set's one conversation (its manifest)"""
++    m = dict(line.split("=", 1) for line in (Path(set_dir) / "state" / "conv-000" / "manifest").read_text().splitlines())
++    return int(m["positions"])
++
++
++PROMPT = list(range(1, 301))
++
++
++@test
++def save_restore_same_continuation():
++    d = TMP / "st-roundtrip"
++    # uninterrupted: two turns in one engine
++    a = Engine()
++    t1, _, _, _ = a.gen(PROMPT)
++    turn2 = PROMPT + t1 + [5, 6, 7]
++    ta, _, ra, _ = a.gen(turn2)
++    a.close()
++    # the same first turn, saved, the engine ended; a new one restores and takes the second turn
++    b = Engine()
++    assert b.gen(PROMPT)[0] == t1
++    b.send(f"SAVEALL {d}")
++    line = b.line()
++    assert line.startswith("SAVED 1 "), line
++    assert b.close() == 0
++    n = saved_positions(d)
++    assert len(PROMPT) <= n <= len(PROMPT) + len(t1), n
++    mark = err_mark()
++    c = Engine(["--restore", str(d)])
++    tc, _, rc, _ = c.gen(turn2)
++    c.close()
++    assert tc == ta, (tc, ta)
++    assert rc == ra == n, (rc, ra, n)   # only the turn's new tokens read
++    assert "restored from" in err_since(mark)
++    # without the restore the whole of it is read
++    e = Engine()
++    _, _, r0, _ = e.gen(turn2)
++    e.close()
++    assert r0 == 0, r0
++
++
++@test
++def quit_eof_and_sigterm_save_with_state_dir():
++    for how in ("quit", "eof", "sigterm"):
++        d = TMP / f"st-{how}"
++        mark = err_mark()
++        e = Engine(Q4E_STATE_DIR=str(d))
++        toks, _, _, _ = e.gen(PROMPT)
++        if how == "quit":
++            assert e.close() == 0
++        elif how == "eof":
++            e.p.stdin.close()
++            assert e.p.wait(timeout=5) == 0
++        else:
++            e.p.send_signal(signal.SIGTERM)
++            assert e.p.wait(timeout=5) == 0
++        assert "no saved conversations" in err_since(mark), how   # the first start: nothing there yet
++        assert (d / "state" / "index").exists(), how
++        assert not (d / "state.tmp").exists() and not (d / "state.old").exists(), how
++        # the next engine with the same Q4E_STATE_DIR starts where it was
++        e = Engine(Q4E_STATE_DIR=str(d))
++        _, _, r, _ = e.gen(PROMPT + toks + [9])
++        assert r == saved_positions(d), (how, r)
++        e.close()
++
++
++@test
++def sigterm_stops_a_running_request_then_saves():
++    d = TMP / "st-sigterm-busy"
++    e = Engine(Q4E_STATE_DIR=str(d), Q4E_MOCK_TOKEN_MS=50)
++    e.send("GEN 1000 " + ",".join(map(str, PROMPT)))
++    while not e.line().startswith("T "):
++        pass
++    e.p.send_signal(signal.SIGTERM)
++    lines = []
++    while True:
++        line = e.line()
++        if line is None:
++            break
++        lines.append(line)
++    assert e.p.wait(timeout=5) == 0
++    done = [x for x in lines if x.startswith("DONE")]
++    assert done and done[0].split()[5] == "cancel", lines
++    assert saved_positions(d) >= len(PROMPT)
++
++
++@test
++def another_models_set_refused_and_kept():
++    d = TMP / "st-model"
++    e = Engine()
++    toks, _, _, _ = e.gen(PROMPT)
++    e.send(f"SAVEALL {d}")
++    assert e.line().startswith("SAVED 1 ")
++    e.close()
++    before = (d / "state" / "conv-000" / "manifest").read_text()
++    mark = err_mark()
++    e = Engine(["--restore", str(d)], Q4E_MOCK_FP="other-model")
++    log = err_since(mark)
++    assert "REFUSED" in log and "another model" in log, log
++    _, _, r, _ = e.gen(PROMPT + toks)
++    assert r == 0, r   # a clean start
++    # its own save never writes over the other model's set
++    e.send(f"SAVEALL {d}")
++    line = e.line()
++    assert line.startswith("ERR SAVEALL: ") and "another model" in line, line
++    e.close()
++    assert (d / "state" / "conv-000" / "manifest").read_text() == before
++
++
++@test
++def damaged_or_truncated_files_refused():
++    for damage in ("truncate", "flip", "index"):
++        d = TMP / f"st-{damage}"
++        e = Engine()
++        toks, _, _, _ = e.gen(PROMPT)
++        e.send(f"SAVEALL {d}")
++        assert e.line().startswith("SAVED 1 ")
++        e.close()
++        f = d / "state" / "conv-000" / "ctx.bin"
++        b = bytearray(f.read_bytes())
++        if damage == "truncate":
++            f.write_bytes(b[:-4])
++        elif damage == "flip":
++            b[17] ^= 0x40
++            f.write_bytes(b)
++        else:
++            (d / "state" / "index").write_text("format=q4e-state-1\nconversations=3\n")
++        mark = err_mark()
++        e = Engine(["--restore", str(d)])
++        log = err_since(mark)
++        assert "REFUSED" in log, (damage, log)
++        _, _, r, _ = e.gen(PROMPT + toks)
++        assert r == 0, (damage, r)
++        e.close()
++
++
++@test
++def absent_or_empty_state_dir_is_a_clean_start():
++    for d in (TMP / "st-none", TMP / "st-empty"):
++        if d.name == "st-empty":
++            d.mkdir(exist_ok=True)
++        mark = err_mark()
++        e = Engine(["--restore", str(d)])
++        assert e.ready == "READY 4096 stop", e.ready
++        log = err_since(mark)
++        assert "no saved conversations" in log and "REFUSED" not in log and "ERROR" not in log, log
++        toks, done, r, _ = e.gen([1, 2, 3])
++        assert toks == FALLBACK + [EOS] and r == 0
++        e.close()
++
++
++@test
++def save_lines_refused_or_answered():
++    d = TMP / "st-lines"
++    e = Engine()
++    for bad in ("SAVE", "SAVE x", "SAVE -1", "SAVE 99", f"SAVEALL {d} extra"):
++        e.send(bad)
++        line = e.line()
++        assert line.startswith("ERR SAVE"), (bad, line)
++    e.send(f"SAVE 0 {d}")   # nothing in slot 0 yet
++    assert e.line().startswith("ERR SAVE: "), "an empty slot"
++    e.send(f"SAVEALL {d}")  # an explicit save of nothing: an empty set
++    assert e.line().startswith("SAVED 0 ")
++    e.gen(PROMPT)
++    e.send(f"SAVE 0 {d}")
++    assert e.line().startswith("SAVED 1 ")
++    # the engine goes on after a save (the mock goes back to its copy at 256)
++    _, _, r, _ = e.gen(PROMPT + [1])
++    assert r == 256, r
++    e.close()
++
++
+ def main():
+     if not Path(MOCK).exists():
+         sys.exit(f"no {MOCK}: build it with serve/build_mock.sh")
+diff --git a/engine-q4e/src/gguf_min.hpp b/engine-q4e/src/gguf_min.hpp
+index d7228d8..d64c603 100644
+--- a/engine-q4e/src/gguf_min.hpp
++++ b/engine-q4e/src/gguf_min.hpp
+@@ -43,6 +43,7 @@ public:
+     std::vector<uint64_t> ua(const std::string& key) const;  // the same array as unsigned
+     bool has(const std::string& key) const;
+     const std::vector<std::string>& sa(const std::string& key) const;   // string arrays (the tokenizer's tokens)
++    const std::map<std::string, GTensor>& tensors() const { return tensors_; }   // every tensor, by name
+ private:
+     struct Map { void* base = nullptr; size_t size = 0; int fd = -1; };
+     std::vector<Map> maps_;
+diff --git a/engine-q4e/src/q4e.cu b/engine-q4e/src/q4e.cu
+index 31e6b9c..d31cfcb 100644
+--- a/engine-q4e/src/q4e.cu
++++ b/engine-q4e/src/q4e.cu
+@@ -17,7 +17,9 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <cerrno>
+ #include <chrono>
++#include <climits>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -2226,6 +2228,394 @@ struct Engine {
+         if (s == 0) adopted();
+         p.used = ++park_clock;
+     }
++    // ---- saved conversations on disk (9 Dec; q4e_serve.hpp: SAVE, SAVEALL, QUIT and SIGTERM with Q4E_STATE_DIR, --restore). A
++    // conversation's files hold what park_slot keeps (each_slot_buf's buffers for its positions) in two files: states.bin the
++    // recurrent states (card 0's, card 1's; then slot 0's checkpoints: the device one, each host one, a card's each_state bytes
++    // each) and kv.bin the rest (each card's K/V rows, raw and pooled keys); ctx.bin its tokens (int32); its manifest the sizes
++    // and hashes. Back, slot 0's conversation goes into slot 0 as unpark brings one (two tiers: its host rows and an empty cache,
++    // every block read from host memory until a window takes it), the others into the parked pool, from where a prompt that
++    // starts with one brings it into a slot. Every one is its exact tokens, so one that came back is only ever used for a prompt
++    // that starts with them
++    struct ConvPart {
++        void* p;   // its bytes (a card's memory, or host memory)
++        size_t n;
++        bool state, host;
++    };
++    // card kc's parts of slot s's first npos positions, in each_slot_buf's order (the same sizes in every slot)
++    std::vector<ConvPart> conv_parts(Card& kc, int s, int npos) {
++        std::vector<ConvPart> v;
++        each_slot_buf(kc, s, npos, [&](void* p, size_t n, bool state, bool host) { v.push_back({p, n, state, host}); });
++        return v;
++    }
++    // the same parts in parked conversation p's bytes on card c (each_slot_buf's order there too)
++    std::vector<ConvPart> parked_parts(const Parked& p, int c) {
++        std::vector<ConvPart> v = conv_parts(k[c], 0, (int) p.toks.size());
++        size_t o = 0;
++        for (ConvPart& x : v) x.p = p.h[c] + o, x.host = true, o += x.n;
++        if (o != p.bytes) throw std::runtime_error("q4e: a parked conversation's bytes and its parts differ");
++        return v;
++    }
++    size_t state_floats(Card& kc) {   // a card's recurrent states (a checkpoint's floats)
++        size_t n = 0;
++        each_state(kc, [&](float*, size_t o, size_t m) { n = o + m; });
++        return n;
++    }
++    // page-locked staging for the cards' bytes (the cards idle: copies on the default stream, after sync())
++    struct Staging {
++        uint8_t* h = nullptr;
++        const size_t n = (size_t) 64 << 20;
++        Staging() { CK(cudaHostAlloc((void**) &h, n, cudaHostAllocPortable)); }
++        ~Staging() {
++            if (h) cudaFreeHost(h);
++        }
++        Staging(const Staging&) = delete;
++        Staging& operator=(const Staging&) = delete;
++    };
++    static void part_out(StateFile& f, const Card& kc, const void* src, size_t n, bool host, Staging& st) {
++        if (host) return f.put(src, n);
++        CK(cudaSetDevice(kc.dev));
++        for (size_t o = 0; o < n; o += st.n) {
++            const size_t m = std::min(st.n, n - o);
++            CK(cudaMemcpy(st.h, (const uint8_t*) src + o, m, cudaMemcpyDeviceToHost));
++            f.put(st.h, m);
++        }
++    }
++    static void part_in(StateFile& f, const Card& kc, void* dst, size_t n, bool host, Staging& st) {
++        if (host) return f.get(dst, n);
++        CK(cudaSetDevice(kc.dev));
++        for (size_t o = 0; o < n; o += st.n) {
++            const size_t m = std::min(st.n, n - o);
++            f.get(st.h, m);
++            CK(cudaMemcpy((uint8_t*) dst + o, st.h, m, cudaMemcpyHostToDevice));
++        }
++    }
++    std::string model_name() const { return g.has("general.name") ? g.s("general.name") : std::string("?"); }
++    // what a saved conversation must have been saved by: the model (its name; each tensor's name, type, shape and size and its
++    // first and last 4 KiB) and the layout of a conversation's state here (each_slot_buf's parts for 4 and 8 positions, the
++    // recurrent states; the draft layer's K/V is among them when it is loaded). Not --max-context or the slots: a conversation
++    // that fits comes back into any
++    std::string fp_cache;
++    const std::string& state_fingerprint() {
++        if (!fp_cache.empty()) return fp_cache;
++        Hash64 h;
++        auto u64 = [&](uint64_t v) { h.add(&v, 8); };
++        auto str = [&](const std::string& s) {
++            u64(s.size());
++            h.add(s.data(), s.size());
++        };
++        str("q4e-conv-1");
++        str(model_name());
++        for (const auto& kv : g.tensors()) {
++            const GTensor& t = kv.second;
++            str(kv.first);
++            u64(t.type);
++            for (int64_t e : t.ne) u64((uint64_t) e);
++            u64(t.nbytes);
++            const size_t m = std::min<size_t>(4096, t.nbytes);
++            if (m) {
++                h.add(t.data, m);
++                h.add(t.data + (t.nbytes - m), m);
++            }
++        }
++        for (auto& kc : k) {
++            for (int np : {4, 8})
++                for (const ConvPart& x : conv_parts(kc, 0, np)) u64(x.n), u64(x.state);
++            u64(state_floats(kc));
++        }
++        fp_cache = hex64(h.value());
++        return fp_cache;
++    }
++    // conversation toks into folder d: parts[c] card c's parts; with_ck: slot 0's device checkpoint (at ck_pos), hk its host ones
++    void save_conv(const std::string& d, const std::vector<int>& toks, const std::vector<ConvPart> (&parts)[2], const char* kind, int slot,
++                   long used, bool with_ck, const std::vector<const HostCkpt*>& hk, Staging& st) {
++        std::string hp;
++        for (const HostCkpt* c : hk) hp += (hp.empty() ? "" : ",") + std::to_string(c->pos);
++        Manifest m{{"format", "q4e-conv-1"}, {"fingerprint", state_fingerprint()}, {"model", model_name()}, {"kind", kind},
++                   {"slot", std::to_string(slot)}, {"positions", std::to_string(toks.size())}, {"used", std::to_string(used)},
++                   {"ck_pos", std::to_string(with_ck ? ck_pos : -1)}, {"hck", hp}};
++        static_assert(sizeof(int) == 4, "ctx.bin holds int32 tokens");
++        {
++            StateFile f = StateFile::create(d + "/ctx.bin");
++            f.put(toks.data(), toks.size() * 4);
++            f.finish();
++            m.emplace_back("ctx.bin", std::to_string(f.bytes()) + " " + hex64(f.hash()));
++        }
++        {
++            StateFile f = StateFile::create(d + "/states.bin");
++            for (int c = 0; c < 2; ++c)
++                for (const ConvPart& x : parts[c])
++                    if (x.state) part_out(f, k[c], x.p, x.n, x.host, st);
++            if (with_ck)
++                for (int c = 0; c < 2; ++c) part_out(f, k[c], k[c].ck, state_floats(k[c]) * 4, false, st);
++            for (const HostCkpt* hc : hk)
++                for (int c = 0; c < 2; ++c) part_out(f, k[c], hc->h[c], state_floats(k[c]) * 4, true, st);
++            f.finish();
++            m.emplace_back("states.bin", std::to_string(f.bytes()) + " " + hex64(f.hash()));
++        }
++        {
++            StateFile f = StateFile::create(d + "/kv.bin");
++            for (int c = 0; c < 2; ++c)
++                for (const ConvPart& x : parts[c])
++                    if (!x.state) part_out(f, k[c], x.p, x.n, x.host, st);
++            f.finish();
++            m.emplace_back("kv.bin", std::to_string(f.bytes()) + " " + hex64(f.hash()));
++        }
++        write_manifest(d + "/manifest", m);   // the manifest last: a conversation with one is whole
++    }
++    // the conversations into folder `into` (slot -1: every slot's that holds one, then the parked ones, the latest used first, none
++    // twice; else that engine slot's) -> how many. Between requests (the cards idle once sync() returns)
++    int save_convs(const std::string& into, int slot) {
++        if (slot >= nslot) throw std::runtime_error("engine slot " + std::to_string(slot) + ": there are " + std::to_string(nslot));
++        if (slot >= 0 && slot_hist(slot).empty()) throw std::runtime_error("engine slot " + std::to_string(slot) + " holds no conversation");
++        sync();
++        Staging st;
++        int n = 0;
++        std::vector<const std::vector<int>*> done;
++        auto seen = [&](const std::vector<int>& t) {
++            for (const auto* d : done)
++                if (*d == t) return true;
++            return false;
++        };
++        for (int s = slot < 0 ? 0 : slot; s < (slot < 0 ? nslot : slot + 1); ++s) {
++            const std::vector<int>& h = slot_hist(s);
++            if (h.empty() || seen(h)) continue;
++            const int npos = (int) h.size();
++            const std::vector<ConvPart> parts[2] = {conv_parts(k[0], s, npos), conv_parts(k[1], s, npos)};
++            const bool with_ck = s == 0 && ck_pos >= 0 && ck_pos <= npos && k[0].ck && k[1].ck;
++            std::vector<const HostCkpt*> hk;
++            if (s == 0)
++                for (const HostCkpt& c : hck)
++                    if (c.pos > 0 && c.pos <= npos) hk.push_back(&c);
++            save_conv(conv_dir(into, n++), h, parts, s == 0 ? "live" : "slot", s, 0, with_ck, hk, st);
++            done.push_back(&h);
++        }
++        if (slot >= 0) return n;
++        std::vector<const Parked*> ps;
++        for (const Parked& p : park) ps.push_back(&p);
++        std::sort(ps.begin(), ps.end(), [](const Parked* a, const Parked* b) { return a->used > b->used; });
++        for (const Parked* p : ps) {
++            if (p->toks.empty() || seen(p->toks)) continue;
++            const std::vector<ConvPart> parts[2] = {parked_parts(*p, 0), parked_parts(*p, 1)};
++            save_conv(conv_dir(into, n++), p->toks, parts, "parked", -1, p->used, false, {}, st);
++            done.push_back(&p->toks);
++        }
++        return n;
++    }
++    // a whole number from a manifest (throws on anything else)
++    static long mnum(const Manifest& m, const std::string& key) {
++        const std::string& v = manifest_get(m, key);
++        char* end = nullptr;
++        errno = 0;
++        const long long x = std::strtoll(v.c_str(), &end, 10);
++        if (v.empty() || errno || !end || *end || x < INT32_MIN || x > INT32_MAX) throw std::runtime_error("the manifest's " + key + "=" + v + " is not a number");
++        return (long) x;
++    }
++    // a file of folder d: its size and hash as the manifest says, the size as the layout here expects and on the disk -> the hash
++    static uint64_t file_check(const Manifest& m, const std::string& d, const std::string& name, uint64_t bytes) {
++        std::istringstream is(manifest_get(m, name));
++        unsigned long long b = 0;
++        std::string hs;
++        if (!(is >> b >> hs) || hs.size() != 16) throw std::runtime_error("the manifest's " + name + " line is malformed");
++        if (b != bytes)
++            throw std::runtime_error(name + ": the manifest says " + std::to_string(b) + " bytes, a conversation of its size here has " + std::to_string(bytes));
++        const uint64_t on_disk = StateFile::size_of(d + "/" + name);
++        if (on_disk != bytes) throw std::runtime_error(name + " has " + std::to_string(on_disk) + " bytes of " + std::to_string(bytes) + " (truncated or damaged)");
++        return std::stoull(hs, nullptr, 16);
++    }
++    static void hash_check(const StateFile& f, uint64_t want) {
++        if (f.hash() != want) throw std::runtime_error(f.path() + " is damaged (its hash differs from the manifest's)");
++    }
++    void empty_tier_caches() {   // slot 0's caches of blocks on the cards (two tiers) hold none (as unpark leaves them)
++        for (auto& kc : k) {
++            CK(cudaSetDevice(kc.dev));
++            std::vector<KvTier*> ts;
++            for (auto& L : kc.L) ts.push_back(&L.kt);
++            ts.push_back(&kc.mtp.kt);
++            for (KvTier* t : ts)
++                if (t->bt) {
++                    CK(cudaMemsetAsync(t->bt, 0xFF, (size_t) (MAXPOS / 4) * 4, kc.st));
++                    CK(cudaMemsetAsync(t->own, 0xFF, (size_t) t->cb * 4, kc.st));
++                    CK(cudaMemsetAsync(t->ref, 0, (size_t) t->cb, kc.st));
++                    CK(cudaMemsetAsync(t->hand, 0, 4, kc.st));
++                }
++        }
++        sync();
++    }
++    // one saved conversation (folder d) back: "live" into slot 0, else into the parked pool. -> 1: back, 0: not (no room; said
++    // why in why). Throws when it cannot be trusted (and then nothing of it stays)
++    int restore_conv(const std::string& d, bool live_taken, std::string& why, long& order) {
++        const Manifest m = read_manifest(d + "/manifest");
++        if (manifest_get(m, "format") != "q4e-conv-1") throw std::runtime_error("format " + manifest_get(m, "format") + ", not q4e-conv-1");
++        if (manifest_get(m, "fingerprint") != state_fingerprint())
++            throw std::runtime_error("saved by another model or engine layout (" + manifest_get(m, "fingerprint") + ", here " + state_fingerprint() + ")");
++        const std::string kind = manifest_get(m, "kind");
++        const bool live = kind == "live";
++        if (!live && kind != "slot" && kind != "parked") throw std::runtime_error("kind " + kind);
++        if (live && live_taken) throw std::runtime_error("a second conversation of slot 0 in the set");
++        const long npos = mnum(m, "positions");
++        if (npos < 1) throw std::runtime_error(std::to_string(npos) + " positions");
++        if (npos > MAXPOS) throw std::runtime_error(std::to_string(npos) + " positions; the K/V here holds " + std::to_string(MAXPOS) + " (--max-context)");
++        const long ckp = mnum(m, "ck_pos");
++        if (ckp < -1 || ckp > npos || (!live && ckp != -1)) throw std::runtime_error("ck_pos " + std::to_string(ckp));
++        std::vector<int> hpos;
++        {
++            std::stringstream ss(manifest_get(m, "hck"));
++            for (std::string t; std::getline(ss, t, ',');) {
++                char* end = nullptr;
++                const long v = std::strtol(t.c_str(), &end, 10);
++                if (t.empty() || !end || *end || v <= 0 || v > npos || (!hpos.empty() && v <= hpos.back())) throw std::runtime_error("hck " + manifest_get(m, "hck"));
++                hpos.push_back((int) v);
++            }
++            if (!live && !hpos.empty()) throw std::runtime_error("host checkpoints in a conversation not of slot 0");
++        }
++        order = kind == "parked" ? mnum(m, "used") : LONG_MAX;   // the slots' conversations were the latest
++        // every size before any byte goes anywhere: the layout here, the manifest's, the disk's
++        std::vector<ConvPart> parts[2] = {conv_parts(k[0], 0, (int) npos), conv_parts(k[1], 0, (int) npos)};
++        uint64_t sb = 0, kb = 0, cb[2] = {0, 0};
++        for (int c = 0; c < 2; ++c)
++            for (const ConvPart& x : parts[c]) (x.state ? sb : kb) += x.n, cb[c] += x.n;
++        const uint64_t ckb = (uint64_t) (state_floats(k[0]) + state_floats(k[1])) * 4;
++        sb += (ckp >= 0 ? ckb : 0) + hpos.size() * ckb;
++        const uint64_t h_ctx = file_check(m, d, "ctx.bin", (uint64_t) npos * 4), h_st = file_check(m, d, "states.bin", sb),
++                       h_kv = file_check(m, d, "kv.bin", kb);
++        std::vector<int> toks((size_t) npos);
++        {
++            StateFile f = StateFile::open(d + "/ctx.bin");
++            f.get(toks.data(), toks.size() * 4);
++            f.finish();
++            hash_check(f, h_ctx);
++        }
++        for (int t : toks)
++            if (t < 0 || t >= VOCAB) throw std::runtime_error("ctx.bin holds token " + std::to_string(t) + ", outside the vocabulary");
++        Staging st;
++        if (live) {
++            reset();   // slot 0 empty, no checkpoints
++            empty_tier_caches();
++            std::vector<HostCkpt> hk;
++            try {   // parts: slot 0's own buffers
++                {
++                    StateFile f = StateFile::open(d + "/states.bin");
++                    for (int c = 0; c < 2; ++c)
++                        for (const ConvPart& x : parts[c])
++                            if (x.state) part_in(f, k[c], x.p, x.n, x.host, st);
++                    if (ckp >= 0)
++                        for (auto& kc : k) {
++                            CK(cudaSetDevice(kc.dev));
++                            if (!kc.ck) kc.ck = dalloc(state_floats(kc));
++                            part_in(f, kc, kc.ck, state_floats(kc) * 4, false, st);
++                        }
++                    for (int p : hpos) {
++                        hk.emplace_back();
++                        HostCkpt& c = hk.back();
++                        c.pos = p;
++                        for (int i = 0; i < 2; ++i) {
++                            CK(cudaSetDevice(k[i].dev));
++                            CK(cudaHostAlloc(&c.h[i], state_floats(k[i]) * 4, cudaHostAllocPortable));
++                        }
++                        for (int i = 0; i < 2; ++i) part_in(f, k[i], c.h[i], state_floats(k[i]) * 4, true, st);
++                    }
++                    f.finish();
++                    hash_check(f, h_st);
++                }
++                {
++                    StateFile f = StateFile::open(d + "/kv.bin");
++                    for (int c = 0; c < 2; ++c)
++                        for (const ConvPart& x : parts[c])
++                            if (!x.state) part_in(f, k[c], x.p, x.n, x.host, st);
++                    f.finish();
++                    hash_check(f, h_kv);
++                }
++                sync();
++            } catch (...) {
++                for (HostCkpt& c : hk)
++                    for (float* h : c.h)
++                        if (h) cudaFreeHost(h);
++                reset();   // nothing of it stays (slot 0 empty: its K/V rows are written before they are read)
++                throw;
++            }
++            hist = toks;
++            ck_pos = (int) ckp;
++            hck = std::move(hk);
++            return 1;
++        }
++        // into the parked pool: its bytes in each_slot_buf's order (both cards the same sizes, as park_slot keeps them)
++        if (cb[0] != cb[1]) throw std::runtime_error("the two cards' parts differ in size");
++        const size_t bytes = cb[0];
++        for (const Parked& p : park)
++            if (p.toks == toks) {
++                why = "the same as one restored before it";
++                return 0;
++            }
++        if (!park_cap() || !park_pool[0] || !park_pool[1]) {
++            why = "no parked pool (Q4E_PARK_MIB=0)";
++            return 0;
++        }
++        const size_t off = park_fit(bytes);
++        if (off == SIZE_MAX) {
++            why = "no room left in the parked pool (" + std::to_string(bytes >> 20) + " MiB; Q4E_PARK_MIB " + std::to_string(park_cap() >> 20) + ")";
++            return 0;
++        }
++        Parked p;
++        p.toks = std::move(toks), p.off = off, p.bytes = bytes;
++        for (int c = 0; c < 2; ++c) p.h[c] = park_pool[c] + off;
++        const std::vector<ConvPart> into[2] = {parked_parts(p, 0), parked_parts(p, 1)};
++        {
++            StateFile f = StateFile::open(d + "/states.bin");
++            for (int c = 0; c < 2; ++c)
++                for (const ConvPart& x : into[c])
++                    if (x.state) f.get(x.p, x.n);
++            f.finish();
++            hash_check(f, h_st);
++        }
++        {
++            StateFile f = StateFile::open(d + "/kv.bin");
++            for (int c = 0; c < 2; ++c)
++                for (const ConvPart& x : into[c])
++                    if (!x.state) f.get(x.p, x.n);
++            f.finish();
++            hash_check(f, h_kv);
++        }
++        park_used += bytes;
++        park.push_back(std::move(p));   // only now its place in the pools is taken
++        return 1;
++    }
++    // a saved set's conversations back (before the first request) -> a line for the log. One that cannot be trusted is refused
++    // (an error on stderr) and the others still come back
++    std::string restore_convs(const std::string& set) {
++        const std::vector<std::string> convs = state_convs(set);
++        sync();
++        int live = 0, parked = 0, refused = 0, skipped = 0;
++        long live_pos = 0;
++        std::vector<std::pair<long, size_t>> order;   // the restored parked ones: (how late they were used, their index in park)
++        for (const std::string& d : convs) {
++            std::string why;
++            long ord = 0;
++            const size_t before = park.size();
++            try {
++                const bool live_taken = live > 0;
++                const int got = restore_conv(d, live_taken, why, ord);
++                if (!got) {
++                    ++skipped;
++                    std::fprintf(stderr, "q4e: saved conversation %s not restored: %s\n", d.c_str(), why.c_str());
++                } else if (park.size() > before) {
++                    ++parked;
++                    order.push_back({ord, park.size() - 1});
++                } else {
++                    ++live;
++                    live_pos = (long) hist.size();
++                }
++            } catch (const std::exception& ex) {
++                ++refused;
++                std::fprintf(stderr, "q4e: ERROR: saved conversation %s REFUSED: %s\n", d.c_str(), ex.what());
++            }
++        }
++        std::stable_sort(order.begin(), order.end());   // the oldest first: the latest used get the latest clocks
++        for (const auto& o : order) park[o.second].used = ++park_clock;
++        char buf[256];
++        std::snprintf(buf, sizeof buf, "%d of %zu conversations: slot 0's %s, %d parked (%.2f GB a card), %d not restored, %d refused", live + parked,
++                      convs.size(), live ? (std::to_string(live_pos) + " positions").c_str() : "none", parked, park_used / 1e9, skipped, refused);
++        return buf;
++    }
+     double t_cap = 0;   // seconds in capture_multi
+     int n_cap = 0;
+     // the graphs of multi windows of 1 .. TS rows (any layout: the kernels read it from d_mt / d_mtm), the window's and, with the
+@@ -3256,6 +3646,20 @@ class Served : public ServeEngine {
+         return k;
+     }
+     std::string info() const override { return std::string("mtp=") + (mtp ? "nextn" : "off"); }
++    // ---- saved conversations (Engine::save_convs / restore_convs): a restore comes before the first request, so the draft
++    // layer's pending pairs and drafts are of nothing yet; they are dropped anyway, as batch_adopt drops them for a conversation
++    // that comes into slot 0
++    int save_state(const std::string& into, int slot) override { return en.save_convs(into, slot); }
++    std::string restore_state(const std::string& from) override {
++        const std::string r = en.restore_convs(from);
++        pend.on = false;
++        folded = false;
++        d0 = -1;
++        mout_gone();
++        if (!sd0.empty()) sd0[0] = -1;
++        return r;
++    }
++    std::string state_fingerprint() const override { return en.state_fingerprint(); }
+ 
+   private:
+     // the MTP layer reads its pending pairs, `last` the token of the last one (it must sit at the conversation's end)
+@@ -3377,6 +3781,7 @@ int main(int argc, char** argv) {
+     if (wants_serve(argc, argv)) {
+         int code = 1;
+         try {
++            term_signal_setup();   // first: SIGTERM blocked in every thread made after (the CUDA driver's too), taken by its own
+             code = serve_main(argc, argv);
+         } catch (const std::exception& e) {
+             std::printf("ERR %s\n", e.what());
+diff --git a/engine-q4e/src/q4e_mock.cpp b/engine-q4e/src/q4e_mock.cpp
+index 91b2de8..5e12d87 100644
+--- a/engine-q4e/src/q4e_mock.cpp
++++ b/engine-q4e/src/q4e_mock.cpp
+@@ -136,6 +136,59 @@ public:
+ 
+     std::string info() const override { return "mock=1"; }
+ 
++    // saved conversations: the toy's conversation is its tokens alone (ctx.bin and the manifest, as q4e writes them); the
++    // fingerprint is Q4E_MOCK_FP (default mock-1) and the vocabulary, so a test can make a "different model"
++    std::string state_fingerprint() const override {
++        const char* f = std::getenv("Q4E_MOCK_FP");
++        return std::string(f && *f ? f : "mock-1") + ":" + std::to_string(vocab_);
++    }
++    int save_state(const std::string& into, int slot) override {
++        if (slot > 0) throw std::runtime_error("engine slot " + std::to_string(slot) + ": the mock has one");
++        if (toks_.empty()) {
++            if (slot == 0) throw std::runtime_error("engine slot 0 holds no conversation");
++            return 0;
++        }
++        const std::string d = q4e::conv_dir(into, 0);
++        q4e::StateFile f = q4e::StateFile::create(d + "/ctx.bin");
++        f.put(toks_.data(), toks_.size() * sizeof(int));
++        f.finish();
++        q4e::write_manifest(d + "/manifest", {{"format", "q4e-conv-1"}, {"fingerprint", state_fingerprint()}, {"kind", "live"},
++                                              {"positions", std::to_string(toks_.size())},
++                                              {"ctx.bin", std::to_string(f.bytes()) + " " + q4e::hex64(f.hash())}});
++        log("{\"ev\":\"save\",\"positions\":" + std::to_string(toks_.size()) + "}");
++        return 1;
++    }
++    std::string restore_state(const std::string& from) override {
++        int got = 0, refused = 0;
++        for (const std::string& d : q4e::state_convs(from)) {
++            try {
++                const q4e::Manifest m = q4e::read_manifest(d + "/manifest");
++                if (q4e::manifest_get(m, "fingerprint") != state_fingerprint()) throw std::runtime_error("another model's");
++                const long n = std::stol(q4e::manifest_get(m, "positions"));
++                if (n < 1 || n > ctx_) throw std::runtime_error(std::to_string(n) + " positions");
++                std::istringstream is(q4e::manifest_get(m, "ctx.bin"));
++                unsigned long long bytes = 0;
++                std::string hs;
++                if (!(is >> bytes >> hs) || bytes != (unsigned long long) n * sizeof(int)) throw std::runtime_error("ctx.bin's size");
++                if (q4e::StateFile::size_of(d + "/ctx.bin") != bytes) throw std::runtime_error("ctx.bin is truncated");
++                std::vector<int> t((size_t) n);
++                q4e::StateFile f = q4e::StateFile::open(d + "/ctx.bin");
++                f.get(t.data(), t.size() * sizeof(int));
++                f.finish();
++                if (q4e::hex64(f.hash()) != hs) throw std::runtime_error("ctx.bin is damaged (its hash)");
++                for (int x : t)
++                    if (x < 0 || x >= vocab_) throw std::runtime_error("a token outside the vocabulary");
++                toks_ = std::move(t);
++                ++got;
++                log("{\"ev\":\"restore\",\"positions\":" + std::to_string(n) + "}");
++            } catch (const std::exception& ex) {
++                ++refused;
++                std::fprintf(stderr, "q4e-mock: ERROR: saved conversation %s REFUSED: %s\n", d.c_str(), ex.what());
++            }
++        }
++        return std::to_string(got) + " restored (" + std::to_string(toks_.size()) + " positions), " + std::to_string(refused) + " refused";
++    }
++
+ private:
+     struct Rule {
+         std::vector<int> when, reply;
+@@ -221,6 +274,7 @@ int main(int argc, char** argv) {
+     int code = 2;
+     try {
+         if (!q4e::wants_serve(argc, argv)) throw std::runtime_error("q4e-mock runs as --serve (with Strata's engine arguments)");
++        q4e::term_signal_setup();   // first, as q4e: SIGTERM saves (Q4E_STATE_DIR) and ends
+         const q4e::ServeArgs a = q4e::parse_serve_args(argc, argv);
+         Mock m(a);
+         std::fprintf(stderr, "q4e-mock: context %d, window %d, lookup %d, MTP %d\n", m.max_context(), m.max_window(), a.lookup, a.spec);
+diff --git a/engine-q4e/src/q4e_serve.cpp b/engine-q4e/src/q4e_serve.cpp
+index f5681c6..c8f2fc4 100644
+--- a/engine-q4e/src/q4e_serve.cpp
++++ b/engine-q4e/src/q4e_serve.cpp
+@@ -18,6 +18,14 @@
+ #include <stdexcept>
+ #include <thread>
+ 
++#include <dirent.h>
++#include <fcntl.h>
++#include <ftw.h>
++#include <pthread.h>
++#include <signal.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ namespace q4e {
+ 
+ namespace {
+@@ -216,6 +224,7 @@ struct Input {
+         std::string line;
+         while (std::getline(is, line)) {
+             if (!line.empty() && line.back() == '\r') line.pop_back();
++            if (!line.empty() && line[0] == '\x01') continue;   // the serving loop's own lines (TERM_LINE) never come from stdin
+             if (line == "STOP") {
+                 std::lock_guard<std::mutex> lk(mu);
+                 stop_upto = seq;
+@@ -266,6 +275,16 @@ struct Input {
+         std::lock_guard<std::mutex> lk(mu);
+         return eof && lines.empty();
+     }
++    // SIGTERM (term_signal_setup's thread): the running request stops as after a STOP, and the serving loop's next line is the
++    // TERM line (ahead of any queued request: the process ends)
++    void terminate() {
++        std::lock_guard<std::mutex> lk(mu);
++        stop_upto = seq;
++        if (running > 0) stop_now = true;
++        lines.emplace_front(TERM_LINE, 0);
++        cv.notify_one();
++    }
++    static constexpr const char* TERM_LINE = "\x01TERM";   // run() drops stdin lines that start with \x01, so none is this
+     void begin(long n) {
+         std::lock_guard<std::mutex> lk(mu);
+         running = n;
+@@ -298,8 +317,306 @@ void say_once(const std::string& key, const std::string& what) {
+     if (said.insert(key).second) std::fprintf(stderr, "q4e serve: %s\n", what.c_str());
+ }
+ 
++// ---- saved conversations on disk (q4e_serve.hpp)
++std::string errno_text(const std::string& what, const std::string& path) { return what + " " + path + ": " + std::strerror(errno); }
++
++bool exists(const std::string& path) {
++    struct stat st {};
++    return ::stat(path.c_str(), &st) == 0;
++}
++
++void mkdir_p(const std::string& dir) {
++    if (dir.empty()) throw std::runtime_error("saved conversations: an empty folder name");
++    for (size_t i = 1; i <= dir.size(); ++i) {
++        if (i < dir.size() && dir[i] != '/') continue;
++        const std::string part = dir.substr(0, i);
++        if (::mkdir(part.c_str(), 0755) != 0 && errno != EEXIST) throw std::runtime_error(errno_text("cannot make", part));
++    }
++    struct stat st {};
++    if (::stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) throw std::runtime_error("saved conversations: " + dir + " is not a folder");
++}
++
++int rm_one(const char* p, const struct stat*, int flag, struct FTW*) {
++    return (flag == FTW_DP ? ::rmdir(p) : ::unlink(p)) == 0 || errno == ENOENT ? 0 : -1;
++}
++
++void rm_tree(const std::string& path) {   // a folder and what is in it (symbolic links themselves, never what they point at)
++    if (!exists(path)) return;
++    if (::nftw(path.c_str(), rm_one, 16, FTW_DEPTH | FTW_PHYS) != 0) throw std::runtime_error(errno_text("cannot remove", path));
++}
++
++void sync_dir(const std::string& dir) {   // a folder's entries (a rename, a new file) on the disk
++    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (fd < 0) throw std::runtime_error(errno_text("cannot open", dir));
++    const int r = ::fsync(fd);
++    ::close(fd);
++    if (r != 0) throw std::runtime_error(errno_text("cannot sync", dir));
++}
++
++// ---- SIGTERM: the serving loop's Input while it runs (term_signal_setup's thread tells it)
++std::mutex g_term_mu;
++std::shared_ptr<Input> g_term_input;
++bool g_term_seen = false;
++
+ }  // namespace
+ 
++void Hash64::add(const void* p, size_t len) {
++    auto word = [this](uint64_t w) {
++        h ^= w * 0xC2B2AE3D27D4EB4Full;
++        h = ((h << 31) | (h >> 33)) * 0x9E3779B97F4A7C15ull;
++    };
++    const uint8_t* b = (const uint8_t*) p;
++    n += len;
++    if (nt > 0) {   // the word an earlier add began (nt & 7: the compiler sees it inside tail)
++        const size_t have = (size_t) (nt & 7), take = std::min(len, 8 - have);
++        std::memcpy(tail + have, b, take);
++        b += take, len -= take;
++        nt = (int) (have + take);
++        if (nt < 8) return;
++        uint64_t w;
++        std::memcpy(&w, tail, 8);
++        word(w);
++        nt = 0;
++    }
++    for (; len >= 8; b += 8, len -= 8) {
++        uint64_t w;
++        std::memcpy(&w, b, 8);
++        word(w);
++    }
++    if (len > 0) {   // fewer than 8 left: the next add or value() finishes the word
++        std::memcpy(tail, b, len);
++        nt = (int) len;
++    }
++}
++
++uint64_t Hash64::value() const {
++    uint64_t x = h;
++    if (nt > 0) {
++        uint64_t w = 0;
++        std::memcpy(&w, tail, (size_t) nt);
++        x ^= w * 0xC2B2AE3D27D4EB4Full;
++        x = ((x << 31) | (x >> 33)) * 0x9E3779B97F4A7C15ull;
++    }
++    x ^= n;
++    x ^= x >> 33;
++    x *= 0xFF51AFD7ED558CCDull;
++    x ^= x >> 33;
++    x *= 0xC4CEB9FE1A85EC53ull;
++    x ^= x >> 33;
++    return x;
++}
++
++StateFile StateFile::create(const std::string& path) {
++    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++    if (fd < 0) throw std::runtime_error(errno_text("cannot write", path));
++    return StateFile(fd, path, true);
++}
++
++StateFile StateFile::open(const std::string& path) {
++    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0) throw std::runtime_error(errno_text("cannot read", path));
++    return StateFile(fd, path, false);
++}
++
++StateFile::StateFile(StateFile&& o) noexcept : fd_(o.fd_), path_(std::move(o.path_)), writing_(o.writing_), bytes_(o.bytes_), h_(o.h_) { o.fd_ = -1; }
++
++StateFile::~StateFile() {
++    if (fd_ >= 0) ::close(fd_);
++}
++
++void StateFile::put(const void* p, size_t n) {
++    if (fd_ < 0 || !writing_) throw std::runtime_error("saved conversations: " + path_ + " is not open for writing");
++    h_.add(p, n);
++    const char* c = (const char*) p;
++    while (n > 0) {
++        const ssize_t w = ::write(fd_, c, std::min(n, (size_t) 1 << 30));
++        if (w < 0 && errno == EINTR) continue;
++        if (w <= 0) throw std::runtime_error(errno_text("cannot write", path_));
++        c += w, n -= (size_t) w, bytes_ += (uint64_t) w;
++    }
++}
++
++void StateFile::get(void* p, size_t n) {
++    if (fd_ < 0 || writing_) throw std::runtime_error("saved conversations: " + path_ + " is not open for reading");
++    char* c = (char*) p;
++    const size_t want = n;
++    while (n > 0) {
++        const ssize_t r = ::read(fd_, c, std::min(n, (size_t) 1 << 30));
++        if (r < 0 && errno == EINTR) continue;
++        if (r < 0) throw std::runtime_error(errno_text("cannot read", path_));
++        if (r == 0) throw std::runtime_error("saved conversations: " + path_ + " is shorter than its manifest says (truncated)");
++        c += r, n -= (size_t) r, bytes_ += (uint64_t) r;
++    }
++    h_.add(p, want);
++}
++
++void StateFile::finish() {
++    if (fd_ < 0) return;
++    const int fd = fd_;
++    fd_ = -1;
++    if (writing_) {
++        const int s = ::fsync(fd);
++        const int c = ::close(fd);
++        if (s != 0 || c != 0) throw std::runtime_error(errno_text("cannot finish writing", path_));
++        return;
++    }
++    char extra;
++    ssize_t r;
++    do r = ::read(fd, &extra, 1);
++    while (r < 0 && errno == EINTR);
++    ::close(fd);
++    if (r != 0) throw std::runtime_error("saved conversations: " + path_ + " is longer than its manifest says");
++}
++
++uint64_t StateFile::size_of(const std::string& path) {
++    struct stat st {};
++    if (::stat(path.c_str(), &st) != 0) throw std::runtime_error(errno_text("cannot read", path));
++    return (uint64_t) st.st_size;
++}
++
++std::string hex64(uint64_t v) {
++    char b[17];
++    std::snprintf(b, sizeof b, "%016llx", (unsigned long long) v);
++    return b;
++}
++
++void write_manifest(const std::string& path, const Manifest& m) {
++    std::string text;
++    for (const auto& kv : m) {
++        if (kv.first.empty() || kv.first.find_first_of("=\n") != std::string::npos || kv.second.find('\n') != std::string::npos)
++            throw std::runtime_error("saved conversations: a manifest line that cannot be written: " + kv.first);
++        text += kv.first + "=" + kv.second + "\n";
++    }
++    StateFile f = StateFile::create(path);
++    f.put(text.data(), text.size());
++    f.finish();
++}
++
++Manifest read_manifest(const std::string& path) {
++    const uint64_t size = StateFile::size_of(path);
++    if (size > (1u << 20)) throw std::runtime_error("saved conversations: " + path + " is too large for a manifest");
++    std::string text((size_t) size, '\0');
++    StateFile f = StateFile::open(path);
++    f.get(&text[0], text.size());
++    f.finish();
++    Manifest m;
++    std::stringstream ss(text);
++    for (std::string line; std::getline(ss, line);) {
++        if (line.empty()) continue;
++        const size_t eq = line.find('=');
++        if (eq == std::string::npos || eq == 0) throw std::runtime_error("saved conversations: " + path + ": a malformed line");
++        m.emplace_back(line.substr(0, eq), line.substr(eq + 1));
++    }
++    return m;
++}
++
++const std::string& manifest_get(const Manifest& m, const std::string& key) {
++    for (const auto& kv : m)
++        if (kv.first == key) return kv.second;
++    throw std::runtime_error("saved conversations: the manifest has no " + key);
++}
++
++std::string state_dir_env() {
++    const char* e = std::getenv("Q4E_STATE_DIR");
++    return e ? std::string(e) : std::string();
++}
++
++std::string state_dir_default() {
++    const std::string e = state_dir_env();
++    return e.empty() ? "q4e-state" : e;
++}
++
++std::string state_begin(const std::string& dir) {
++    mkdir_p(dir);
++    const std::string tmp = dir + "/state.tmp";
++    rm_tree(tmp);   // a save cut off before
++    if (::mkdir(tmp.c_str(), 0755) != 0) throw std::runtime_error(errno_text("cannot make", tmp));
++    return tmp;
++}
++
++void state_commit(const std::string& dir, const std::string& fingerprint, int n) {
++    const std::string tmp = dir + "/state.tmp", cur = dir + "/state", old = dir + "/state.old";
++    Manifest idx{{"format", "q4e-state-1"}, {"fingerprint", fingerprint}, {"conversations", std::to_string(n)}};
++    for (int i = 0; i < n; ++i) {
++        char b[32];
++        std::snprintf(b, sizeof b, "conv-%03d", i);
++        idx.emplace_back("conv", b);
++    }
++    write_manifest(tmp + "/index", idx);   // the index last: a set with one is whole
++    sync_dir(tmp);
++    if (exists(cur)) {
++        rm_tree(old);
++        if (::rename(cur.c_str(), old.c_str()) != 0) throw std::runtime_error(errno_text("cannot rename", cur));
++    }
++    if (::rename(tmp.c_str(), cur.c_str()) != 0) throw std::runtime_error(errno_text("cannot rename", tmp));
++    sync_dir(dir);
++    rm_tree(old);
++    sync_dir(dir);
++}
++
++std::string state_find(const std::string& dir) {
++    for (const char* s : {"/state", "/state.old"})
++        if (exists(dir + s + "/index")) return dir + s;
++    return "";
++}
++
++std::string conv_dir(const std::string& into, int i) {
++    char b[32];
++    std::snprintf(b, sizeof b, "/conv-%03d", i);
++    const std::string d = into + b;
++    if (::mkdir(d.c_str(), 0755) != 0) throw std::runtime_error(errno_text("cannot make", d));
++    return d;
++}
++
++Manifest state_index(const std::string& set) {
++    Manifest m = read_manifest(set + "/index");
++    if (manifest_get(m, "format") != "q4e-state-1") throw std::runtime_error("saved conversations: " + set + ": format " + manifest_get(m, "format") + ", not q4e-state-1");
++    return m;
++}
++
++std::vector<std::string> state_convs(const std::string& set) {
++    const Manifest m = state_index(set);
++    std::vector<std::string> out;
++    for (const auto& kv : m)
++        if (kv.first == "conv") {
++            if (kv.second.empty() || kv.second.find('/') != std::string::npos || kv.second[0] == '.')
++                throw std::runtime_error("saved conversations: " + set + "/index names " + kv.second);
++            out.push_back(set + "/" + kv.second);
++        }
++    if (std::to_string(out.size()) != manifest_get(m, "conversations"))
++        throw std::runtime_error("saved conversations: " + set + "/index: its conv lines and its count differ");
++    return out;
++}
++
++void term_signal_setup() {
++    sigset_t s;
++    sigemptyset(&s);
++    sigaddset(&s, SIGTERM);
++    if (int e = pthread_sigmask(SIG_BLOCK, &s, nullptr)) throw std::runtime_error(std::string("pthread_sigmask: ") + std::strerror(e));
++    std::thread([s] {
++        for (;;) {
++            int sig = 0;
++            if (sigwait(&s, &sig) != 0) continue;
++            std::shared_ptr<Input> in;
++            bool again;
++            {
++                std::lock_guard<std::mutex> lk(g_term_mu);
++                in = g_term_input;
++                again = g_term_seen;
++                g_term_seen = true;
++            }
++            if (!in || again) {   // still loading (nothing to save), or a second SIGTERM: end now
++                std::fprintf(stderr, "q4e serve: SIGTERM %s: ending now\n", in ? "again" : "before serving");
++                std::fflush(stderr);
++                std::_Exit(143);
++            }
++            std::fprintf(stderr, "q4e serve: SIGTERM: the running request stops, then %s\n",
++                         state_dir_env().empty() ? "the process ends (no Q4E_STATE_DIR: nothing saved)" : "the conversations are saved and the process ends");
++            in->terminate();
++        }
++    }).detach();
++}
++
+ bool wants_serve(int argc, char** argv) {
+     for (int i = 1; i < argc; ++i)
+         if (std::strcmp(argv[i], "--serve") == 0) return true;
+@@ -328,6 +645,7 @@ ServeArgs parse_serve_args(int argc, char** argv) {
+         else if (k == "--draft-vocab") a.draft_vocab = val();
+         else if (k == "--conversation-cache-mib") a.cache_mib = num(val());
+         else if (k == "--batch") a.batch = num(val());
++        else if (k == "--restore") a.restore = val();
+         else if (k == "--layer-split") val();   // Strata's layer split: q4e splits every layer across the cards
+         else throw std::runtime_error("unknown argument " + k);
+     }
+@@ -571,6 +889,70 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
+     Output o{out, {}};
+     auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
+     std::thread([inp, &in] { inp->run(in); }).detach();
++    {   // SIGTERM from now on: the loop saves (Q4E_STATE_DIR) and ends; one that came while the model loaded is taken now
++        std::lock_guard<std::mutex> lk(g_term_mu);
++        g_term_input = inp;
++    }
++    // ---- saved conversations: the set in --restore's folder (else Q4E_STATE_DIR's) before READY; SAVE / SAVEALL; QUIT, the end of
++    // stdin and SIGTERM save into Q4E_STATE_DIR when it is set
++    {
++        const std::string dir = !a.restore.empty() ? a.restore : state_dir_env();
++        if (!dir.empty()) {
++            const auto t0 = Clock::now();
++            const std::string set = state_find(dir);
++            if (set.empty()) {
++                std::fprintf(stderr, "q4e serve: no saved conversations in %s: a clean start\n", dir.c_str());
++            } else {
++                try {
++                    const std::string fp = e.state_fingerprint(), saved = manifest_get(state_index(set), "fingerprint");
++                    if (fp.empty()) throw std::runtime_error("this engine does not restore conversations");
++                    if (saved != fp)
++                        throw std::runtime_error("they were saved by another model or engine layout (saved " + saved + ", loaded " + fp + ")");
++                    const std::string what = e.restore_state(set);
++                    std::fprintf(stderr, "q4e serve: restored from %s in %.0f ms: %s\n", set.c_str(), ms_since(t0), what.c_str());
++                } catch (const std::exception& ex) {
++                    std::fprintf(stderr, "q4e serve: ERROR: the saved conversations in %s are REFUSED: %s. A clean start\n", set.c_str(), ex.what());
++                }
++            }
++        }
++    }
++    // the conversations (slot -1: all; else that engine slot's) into the set in dir -> how many. auto_: a save on the way out, which
++    // keeps the set there when there is nothing to save. A set of another model's in dir is never written over
++    auto save_set = [&](const std::string& dir, int slot, bool auto_) -> int {
++        const auto t0 = Clock::now();
++        const std::string fp = e.state_fingerprint();
++        if (fp.empty()) throw std::runtime_error("this engine does not save conversations");
++        if (const std::string set = state_find(dir); !set.empty()) {
++            std::string saved;
++            try {
++                saved = manifest_get(state_index(set), "fingerprint");
++            } catch (const std::exception&) {   // a damaged index: the set can never come back, so it may go
++            }
++            if (!saved.empty() && saved != fp)
++                throw std::runtime_error(dir + " holds conversations saved by another model or engine layout (" + saved + "; this one " + fp +
++                                         "): not written over. Give each model its own folder");
++        }
++        const std::string tmp = state_begin(dir);
++        const int n = e.save_state(tmp, slot);
++        if (auto_ && n == 0) {
++            rm_tree(tmp);
++            std::fprintf(stderr, "q4e serve: no conversations to save; %s kept as it was\n", dir.c_str());
++            return 0;
++        }
++        state_commit(dir, fp, n);
++        std::fprintf(stderr, "q4e serve: %d conversation(s) saved in %s/state in %.0f ms\n", n, dir.c_str(), ms_since(t0));
++        return n;
++    };
++    auto save_on_exit = [&](const char* why) {
++        const std::string dir = state_dir_env();
++        if (dir.empty()) return;
++        try {
++            std::fprintf(stderr, "q4e serve: %s: saving the conversations in %s\n", why, dir.c_str());
++            save_set(dir, -1, true);
++        } catch (const std::exception& ex) {
++            std::fprintf(stderr, "q4e serve: ERROR: %s: the conversations were not saved: %s\n", why, ex.what());
++        }
++    };
+     const DraftHook drafts = default_drafts(e, a);
+     const int nbatch = e.batch_slots();
+     // drafts in the batch slots' windows (Q4E_BATCH_DRAFTS=0: one token a slot, as before 6 Dec)
+@@ -881,7 +1263,10 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
+         // requests first; the decoding slots' window when none is waiting
+         const bool busy = any_decoding();
+         if (!inp->next(line, seq, !busy)) {
+-            if (inp->closed()) return 0;
++            if (inp->closed()) {
++                save_on_exit("the end of stdin");
++                return 0;
++            }
+             try {
+                 decode_step();
+             } catch (const std::exception& ex) {
+@@ -892,8 +1277,43 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out)
+             continue;
+         }
+         if (line.empty()) continue;
++        if (line == Input::TERM_LINE) {
++            save_on_exit("SIGTERM");
++            return 0;
++        }
+         const std::string cmd = line.substr(0, line.find(' '));
+-        if (cmd == "QUIT") return 0;
++        if (cmd == "QUIT") {
++            save_on_exit("QUIT");
++            return 0;
++        }
++        if (cmd == "SAVE" || cmd == "SAVEALL") {   // SAVEALL [DIR], SAVE <engine slot> [DIR]
++            std::istringstream is(line.substr(cmd.size()));
++            std::string w, dir;
++            int slot = -1;
++            bool ok = true;
++            if (cmd == "SAVE") {
++                long long v = -1;
++                ok = (is >> w) && whole(w, v) && v >= 0 && v < MAX_SLOTS;
++                slot = (int) v;
++            }
++            if (ok && (is >> dir) && (is >> w)) ok = false;   // text after the folder
++            if (!ok) {
++                o.say("ERR " + cmd + ": " + (cmd == "SAVE" ? "SAVE <engine slot> [DIR]" : "SAVEALL [DIR]"));
++                continue;
++            }
++            if (dir.empty()) dir = state_dir_default();
++            const auto t0 = Clock::now();
++            try {
++                const int n = save_set(dir, slot, false);
++                char buf[64];
++                std::snprintf(buf, sizeof buf, "SAVED %d %.1f", n, ms_since(t0));
++                o.say(buf);
++            } catch (const std::exception& ex) {
++                o.say("ERR " + cmd + ": " + ex.what());
++                std::fprintf(stderr, "q4e serve: %s failed: %s\n", cmd.c_str(), ex.what());
++            }
++            continue;
++        }
+         if (cmd == "VRAM") {
+             o.say("ERR VRAM: q4e has no elastic expert cache");
+             continue;
+diff --git a/engine-q4e/src/q4e_serve.hpp b/engine-q4e/src/q4e_serve.hpp
+index 3c245d4..ce0f20e 100644
+--- a/engine-q4e/src/q4e_serve.hpp
++++ b/engine-q4e/src/q4e_serve.hpp
+@@ -6,6 +6,10 @@
+ //          [--conversation-cache-mib M] [--batch 1]
+ //
+ // In: GEN <max_new> [key=value ...] <ids csv>; STOP (the latest request ends at its next chunk or window); QUIT.
++// Saved conversations: SAVEALL [DIR] and SAVE <engine slot> [DIR] (DIR: Q4E_STATE_DIR, else q4e-state) answer
++// SAVED <conversations> <ms> or ERR; with Q4E_STATE_DIR set, QUIT, the end of stdin and SIGTERM save all of them there first;
++// --restore DIR (else Q4E_STATE_DIR) brings them back before READY (refused loudly, and a clean start, when they do not fit
++// the loaded model or a file is damaged).
+ // Out: INFO ..., READY <max_ctx> stop at start; for a request RESUME <reused>, PP <read> <total> <ms> <tok/s> while the
+ // prompt is read, T <id> per token, then DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
+ // <drafts_accepted> <drafts_offered> <reused>, or ERR <why> (a request the engine refused; after a failure inside the
+@@ -20,6 +24,7 @@
+ #include <functional>
+ #include <iostream>
+ #include <optional>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -110,7 +115,80 @@ public:
+         (void) T, (void) n, (void) mtp;
+         return 0.0;
+     }
++
++    // ---- saved conversations (optional; SAVE, SAVEALL, QUIT and SIGTERM with Q4E_STATE_DIR, --restore). save_state: the
++    // conversations the engine holds (slot -1: all of them; else that engine slot's) as subfolders conv-NNN of the folder `into`
++    // (a saved set being written: state_begin) -> how many. restore_state: a saved set's conversations (the folder state_find
++    // names), before the first request -> a line for the log. Both throw std::runtime_error with the reason; a restore that
++    // throws leaves the engine as it started (nothing restored), and one that drops a conversation it cannot trust says so
++    virtual int save_state(const std::string& into, int slot) {
++        (void) into, (void) slot;
++        throw std::runtime_error("this engine does not save conversations");
++    }
++    virtual std::string restore_state(const std::string& from) {
++        (void) from;
++        throw std::runtime_error("this engine does not restore conversations");
++    }
++    // what saved conversations must have been saved by to come back here (the loaded model and the engine's layout of a
++    // conversation's state); "": this engine saves none
++    virtual std::string state_fingerprint() const { return ""; }
++};
++
++// ---- saved conversations on disk: plain C++, shared by q4e and q4e-mock. A saved set is the folder DIR/state: a file `index`
++// (the conversations' subfolders) and a subfolder conv-NNN a conversation (its `manifest` of key=value lines and its files).
++// A save writes DIR/state.tmp, then swaps it in (DIR/state.old for the moment between the two renames), so a save cut off part
++// way leaves the set before it whole
++struct Hash64 {   // a 64-bit hash of a byte stream (a saved file's check against a truncated or damaged copy, not security)
++    uint64_t h = 0x9E3779B97F4A7C15ull, n = 0;
++    uint8_t tail[8] = {};
++    int nt = 0;
++    void add(const void* p, size_t len);
++    uint64_t value() const;
++};
++// a saved file written or read in parts, every byte through its Hash64; errors throw (with the path and errno's reason)
++class StateFile {
++public:
++    static StateFile create(const std::string& path);
++    static StateFile open(const std::string& path);
++    StateFile(StateFile&& o) noexcept;
++    StateFile& operator=(StateFile&&) = delete;
++    StateFile(const StateFile&) = delete;
++    ~StateFile();
++    void put(const void* p, size_t n);
++    void get(void* p, size_t n);   // exactly n bytes, or throws (a short file)
++    void finish();                 // written: flushed to the disk and closed; read: closed, and throws if bytes are left over
++    uint64_t bytes() const { return bytes_; }
++    uint64_t hash() const { return h_.value(); }
++    const std::string& path() const { return path_; }
++    // the file's size on disk
++    static uint64_t size_of(const std::string& path);
++private:
++    StateFile(int fd, std::string path, bool writing) : fd_(fd), path_(std::move(path)), writing_(writing) {}
++    int fd_ = -1;
++    std::string path_;
++    bool writing_ = false;
++    uint64_t bytes_ = 0;
++    Hash64 h_;
+ };
++using Manifest = std::vector<std::pair<std::string, std::string>>;   // key=value lines, in order
++void write_manifest(const std::string& path, const Manifest& m);
++Manifest read_manifest(const std::string& path);                     // throws on a missing or malformed file
++const std::string& manifest_get(const Manifest& m, const std::string& key);   // throws when the key is missing
++std::string hex64(uint64_t v);
++// the saved set's folder for SAVE / SAVEALL without one: Q4E_STATE_DIR, else "q4e-state" (in the working folder)
++std::string state_dir_default();
++// Q4E_STATE_DIR when it is set (not empty): QUIT, the end of stdin and SIGTERM save there
++std::string state_dir_env();
++std::string state_begin(const std::string& dir);   // DIR/state.tmp, made empty -> its path
++// DIR/state.tmp gets its index (the fingerprint, the n conversations conv-000 ..) and becomes DIR/state
++void state_commit(const std::string& dir, const std::string& fingerprint, int n);
++std::string state_find(const std::string& dir);    // DIR/state, else DIR/state.old (a save cut off between its renames), else ""
++std::string conv_dir(const std::string& into, int i);   // into/conv-NNN, made
++Manifest state_index(const std::string& set);      // the set's index (format, fingerprint, conversations, conv lines); throws
++std::vector<std::string> state_convs(const std::string& set);   // the subfolders the set's index names, in order
++// SIGTERM: blocked in every thread (call first in main, before any thread starts) and taken by a thread of its own, which asks
++// the serving loop to save (Q4E_STATE_DIR) and end; before the loop runs (the model loading) the process ends at once (143)
++void term_signal_setup();
+ 
+ // Strata's engine arguments (the config's "args", after --serve)
+ struct ServeArgs {
+@@ -120,6 +198,7 @@ struct ServeArgs {
+     int lookup = 0;    // --lookup: prompt-lookup drafts a window (0: none)
+     int batch = 1;
+     long cache_mib = 0;
++    std::string restore;   // --restore DIR: the saved set in DIR comes back before the first request (else Q4E_STATE_DIR's)
+ };
+ ServeArgs parse_serve_args(int argc, char** argv);
+ bool wants_serve(int argc, char** argv);   // --serve among the arguments
+-- 
+2.43.0
+
