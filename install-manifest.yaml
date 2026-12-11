@@ -1,0 +1,55 @@
+# P100 Switchboard install manifest: pinned third-party dependencies and
+# model weights for `install.sh`. Everything here is pinned: deps by git
+# SHA, weight files by SHA-256 of the GGUF blob.
+#
+# deps: complete and verbatim-pinned (git SHAs as recorded at pin time).
+deps:
+  - name: Scream-P100
+    url: https://github.com/Megla123/Scream-P100.git
+    sha: bdb2f60
+    purpose: engine source (the base our q4e KV-persistence patch applies to)
+  - name: Strata
+    url: https://github.com/Niko1221/Strata.git
+    sha: c62d5e3
+    purpose: serving wrapper that launches the engine and owns the env whitelist
+  - name: llama.cpp-kmic
+    url: https://github.com/Kmic-68/llama.cpp.git
+    sha: 83a7f08393c1fe25de2122b25d9adea11e44f636
+    purpose: llama-server for the dense Qwen3.8-27B (MTP speculative decoding)
+
+# weights: Unsloth GGUF quantizations from Hugging Face. Repos and exact
+# file names verified against the HF API on 2026-12-11 (the repo listing
+# matches the file names on infer-p100 — Qwen3.8-27B-UD-Q5_K_M.gguf,
+# Qwen4-35B-A3B-UD-Q4_K_XL-{00001,00002}-of-00002.gguf). SHA-256 values are
+# the files' LFS object ids from the HF API (the canonical content hash
+# of each GGUF blob), so they can be checked with `sha256sum` against the
+# copies already on infer-p100 with no download.
+weights:
+  - model: qwen27b
+    files:
+      - url: https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q5_K_M.gguf
+        sha256: e2771d4c10c6b77141552ea7a21631067271f17baf918f46a3cba78495f92e1e
+
+  - model: q4e
+    files:
+      - url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+        sha256: df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
+      - url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+        sha256: 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+
+  # flashnext: UD-Q4_K_XL per the models.yaml display name ("Flash-Next
+  # 125B (UD-Q4_K_XL)"). CAVEAT: /data/flash-next/models/ could not be
+  # listed from the authoring host (SSH as sblanken to infer-p100 was
+  # unreachable), so this shard set is reconstructed from the verified
+  # repo listing. Confirm the box actually holds these four files before
+  # relying on this entry for a production install.
+  - model: flashnext
+    files:
+      - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+        sha256: acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858
+      - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
+        sha256: 45792ae869072d8229384c51c7c73dd959e191505252b41dd71852d9746f5ce4
+      - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf
+        sha256: 8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82
+      - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf
+        sha256: 5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36
