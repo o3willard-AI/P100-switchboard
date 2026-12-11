@@ -4,6 +4,14 @@ A switchboard for switching between the three local inference models on
 `infer-p100` (192.168.101.16, 2× Tesla P100 = 32GB VRAM) from a browser. One
 model runs at a time; this app stops the current one and starts the target.
 
+> **Support horizon: ~mid-2028.** The P100 (Pascal, `sm_60`) is
+> architecturally end-of-life. CUDA 13 drops Pascal entirely — CUDA 12.9 is the
+> last toolkit that targets it, and driver branch 580 is the final driver for
+> pre-Turing GPUs (LTS through ~mid-2028). This project pins CUDA 12.x + driver
+> 580 + Ubuntu 24.04; existing installs keep running after 580's LTS ends, but
+> no new toolkits or drivers will target this hardware. A different card family
+> is a different project.
+
 ## Why
 
 The 3060 Strata box is being kept powered off to save electricity. The P100 box
