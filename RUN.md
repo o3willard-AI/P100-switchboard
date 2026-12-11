@@ -24,6 +24,27 @@ LAN-trusted, no auth — never expose port 9000 beyond the LAN.
 | GET | `/api/status` | JSON: `{current, health, models: {<id>: {name, port, status}}}` |
 | POST | `/api/switch/<id>` | Stop current, start `<id>`, block until healthy or timeout; returns resulting status |
 
+## Switching from the shell
+
+```
+./switchboard list           # id name kind port running|stopped
+./switchboard status         # current model, health, per-model status
+./switchboard switch q4e     # stop the rest, start q4e, wait for /health
+```
+
+Exit codes: `0` ok (incl. already current), `1` unknown id / switch already in
+progress, `2` port or VRAM would not free, `3` health timeout, `4` usage error.
+Symlink it onto your PATH (`ln -s "$PWD/switchboard" ~/.local/bin/`) or call it
+as `./switchboard`. It reads the same `models.yaml` as the service and prints
+plain text only.
+
+Caveat: a process-group model is stopped by signalling the process group it was
+started in, so only the process that started it can stop it. The long-running
+web service keeps that handle; a one-shot `switchboard switch` does not. In
+practice that means a process-group model started by the CLI has to be stopped
+by hand (the CLI prints the hint, and `~/.switchboard/<id>.log` names the
+process) before the next switch. systemd models (`qwen27b`) are unaffected.
+
 Model ids: `qwen27b` (systemd `llama-server`, :1234), `q4e`
 (process group, :8080), `flashnext` (process group, :8081).
 Each model has a DISTINCT port on purpose: an agent harness pointed

@@ -435,9 +435,16 @@ class ModelManager:
                 self._switching = None
 
     def status(self):
-        """{current, health, switching, models: {id: {name, port, ctx, status}}}."""
+        """{current, health, switching, models: {id: {name, port, ctx, status}}}.
+
+        `current` is only reported when the registry still defines it: after a
+        model is renamed or removed (models.yaml is data, so that is a one-line
+        edit), a state file naming the old id would otherwise KeyError here -
+        and both /api/status and `switchboard list|status` read this.
+        """
         state = self.store.load()
-        current = state.get("current")
+        stored_current = state.get("current")
+        current = stored_current if stored_current in self.models else None
         with self._lock:
             switching = self._switching
         models = {}
@@ -462,7 +469,12 @@ class ModelManager:
         health = None
         if current:
             health = "healthy" if models[current]["status"] == "running" else "loading"
-        return {"current": current, "health": health, "switching": switching, "models": models}
+        payload = {"current": current, "health": health, "switching": switching, "models": models}
+        if stored_current and stored_current != current:
+            # Reported, not hidden: the state file still names it, so the
+            # operator can see why the box is idle.
+            payload["stale_current"] = stored_current
+        return payload
 
 
 app = Flask(__name__)

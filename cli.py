@@ -1,0 +1,235 @@
+"""P100 Switchboard CLI — the primary interface.
+
+Spec: docs/planning/generalize-spec-decomposition.md section 1.2.
+
+    switchboard list           one line per model
+    switchboard status         current model, health, per-model status
+    switchboard switch <id>    stop the current model, start <id>, wait for it
+
+Plain text only — one record per line, no colours, no TUI — so a shell script can
+read it. This module holds no switching logic of its own: it drives the
+`ModelManager` and `load_registry` from `app.py`, so the CLI and the HTTP API
+cannot drift apart.
+
+Exit codes (stable — branch on these, they are part of the interface):
+
+    0  the switch succeeded (including "already current": nothing to do is
+       success)
+    1  unknown model id, a switch already in progress, or a failure this CLI
+       does not recognise (a failure never reads as success)
+    2  the previous model would not free its port, or its VRAM did not fall
+       back to idle
+    3  the target did not become healthy within its load_timeout_s
+    4  usage error — deliberately NOT 2, so a typo in a script cannot be
+       mistaken for "port busy"
+
+Columns are padded and `name` is free text that may contain spaces: the model id
+is always the first field.
+"""
+
+import argparse
+import re
+import sys
+
+from app import ModelManager, load_registry
+
+EXIT_OK = 0
+EXIT_UNKNOWN = 1
+EXIT_BUSY = 2
+EXIT_TIMEOUT = 3
+EXIT_USAGE = 4
+
+
+class UsageError(Exception):
+    """A usage mistake. Reported as EXIT_USAGE, never as EXIT_BUSY."""
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse's own usage errors exit with 2 — which means "port busy" here."""
+
+    def error(self, message):
+        raise UsageError(f"{self.prog}: {message}")
+
+
+def build_parser():
+    parser = _Parser(
+        prog="switchboard",
+        description="Switch which model the inference box is serving.",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="{list,status,switch}")
+    sub.add_parser(
+        "list",
+        help="one line per model: id name kind port running|stopped",
+        description=(
+            "One line per model: id name kind port running|stopped. "
+            "'running' means the current model answers its health check; a "
+            "current model that is still loading is reported as stopped here - "
+            "use 'status' for the exact state."
+        ),
+    )
+    sub.add_parser(
+        "status",
+        help="current model, health and per-model status",
+        description="The /api/status payload as plain text.",
+    )
+    switch = sub.add_parser(
+        "switch",
+        help="stop the current model and start <id>",
+        description=(
+            "Stops every other model, starts <id> and blocks until it is healthy "
+            "or its load_timeout_s elapses, then prints the resulting status."
+        ),
+    )
+    switch.add_argument("model_id", metavar="<id>", help="the model id to switch to")
+    return parser
+
+
+def exit_code_for(result):
+    """Map a ModelManager.switch() result onto the documented exit codes.
+
+    The mapping follows the manager's own error strings; a failure that is not
+    recognised still exits non-zero (1), and never borrows the busy/timeout
+    codes, so a script cannot be told the wrong story about what happened.
+    """
+    if result.get("success"):
+        return EXIT_OK
+    error = str(result.get("error") or "")
+    if error.startswith("unknown model:"):
+        return EXIT_UNKNOWN
+    if error.startswith("could not free port") or error.startswith("VRAM did not free in time"):
+        return EXIT_BUSY
+    if error.endswith("did not become healthy in time"):
+        return EXIT_TIMEOUT
+    # "switch already in progress" — a transient failure, per the spec.
+    return EXIT_UNKNOWN
+
+
+BUSY_HINTS = {
+    # The manager stops a process-group model by signalling the process group it
+    # started, so a fresh process (every CLI invocation is one) cannot stop one
+    # another process started. Say that, instead of leaving the operator to
+    # guess why the port is still busy.
+    "process-group": (
+        "hint: {model} is still listening on {port}, and a process-group model can "
+        "only be stopped by the process that started it. Stop {model} first - send "
+        "SIGTERM to the process group it runs in (see {log}) - then switch."
+    ),
+    "systemd": (
+        "hint: {model} is still listening on {port}; stop its systemd unit first "
+        "({stop_cmd})."
+    ),
+}
+
+
+def busy_hint(error, models):
+    """A next step for the failure a fresh process cannot fix by itself, or None."""
+    match = re.match(r"could not free port (\d+)", str(error))
+    if not match:
+        return None
+    port = match.group(1)
+    model_id = next(
+        (mid for mid, spec in models.items() if str(spec.get("port")) == port), None
+    )
+    spec = models.get(model_id, {})
+    template = BUSY_HINTS.get(spec.get("kind"))
+    if not template:
+        return None
+    return template.format(
+        model=model_id, port=port, log=f"~/.switchboard/{model_id}.log",
+        stop_cmd=" ".join(spec.get("stop") or ["its unit"]),
+    )
+
+
+def _list_state(entry):
+    """`list` is the concise view: running, or stopped."""
+    return "running" if entry.get("status") == "running" else "stopped"
+
+
+def _rows(payload, models, state_of):
+    """`id  name  kind  port  state` — the one renderer list and status share."""
+    rows = []
+    for model_id, entry in payload.get("models", {}).items():
+        spec = models.get(model_id, {})
+        rows.append([
+            str(model_id),
+            str(entry.get("name", "")),
+            str(spec.get("kind", "")),
+            str(entry.get("port", spec.get("port", ""))),
+            state_of(entry),
+        ])
+    widths = [max(len(row[i]) for row in rows) for i in range(4)] if rows else [0] * 4
+    return [
+        "  ".join([row[i].ljust(widths[i]) for i in range(4)] + [row[4]]).rstrip()
+        for row in rows
+    ]
+
+
+def render_list(payload, models):
+    """Lines for `switchboard list`."""
+    return _rows(payload, models, _list_state)
+
+
+def render_status(payload, models):
+    """Lines for `switchboard status` / the tail of a successful switch."""
+    switching = payload.get("switching")
+    lines = [
+        f"current: {payload.get('current') or 'none'}",
+        f"health: {payload.get('health') or 'none'}",
+        f"switching: {switching['from'] + ' -> ' + switching['to'] if switching else 'none'}",
+    ]
+    if payload.get("stale_current"):
+        # state.json names a model the registry no longer defines
+        lines.append(f"stale_current: {payload['stale_current']}")
+    lines += _rows(payload, models, lambda entry: str(entry.get("status", "")))
+    return lines
+
+
+def default_manager():
+    """The manager the command uses for real — the same registry the app loads."""
+    return ModelManager(models=load_registry()["models"])
+
+
+def main(argv=None, manager=None):
+    """Run the CLI and return the process exit code (never calls sys.exit).
+
+    `manager` is injectable so the tests can drive a fake manager; when it is
+    omitted the real one is built from models.yaml.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except UsageError as exc:
+        print(f"{exc}\nrun 'switchboard --help' for usage", file=sys.stderr)
+        return EXIT_USAGE
+    except SystemExit as exc:  # --help / --version print and leave with their code
+        return int(exc.code or 0)
+
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        return EXIT_USAGE
+
+    manager = manager if manager is not None else default_manager()
+
+    if args.command == "list":
+        print("\n".join(render_list(manager.status(), manager.models)))
+        return EXIT_OK
+    if args.command == "status":
+        print("\n".join(render_status(manager.status(), manager.models)))
+        return EXIT_OK
+
+    result = manager.switch(args.model_id)
+    if not result.get("success"):
+        code = exit_code_for(result)
+        print(str(result.get("error") or "switch failed"), file=sys.stderr)
+        if code == EXIT_BUSY:
+            hint = busy_hint(result.get("error"), manager.models)
+            if hint:
+                print(hint, file=sys.stderr)
+        return code
+    print("\n".join(render_status(manager.status(), manager.models)))
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

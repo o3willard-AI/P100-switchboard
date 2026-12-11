@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""`switchboard` — entry point for the CLI in cli.py (commands, exit codes).
+
+Works from anywhere: symlink or copy it onto your PATH, e.g.
+
+    ln -s "$PWD/switchboard" ~/.local/bin/switchboard
+
+The repo directory is derived from this file's real path, so a symlink is fine.
+"""
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from cli import main  # noqa: E402  (needs the path set above)
+
+if __name__ == "__main__":
+    sys.exit(main())

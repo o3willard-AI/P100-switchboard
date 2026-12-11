@@ -40,6 +40,43 @@ _RUNTIME = tempfile.TemporaryDirectory(prefix="switchboard-tests-")
 RUNTIME = _RUNTIME.name
 
 
+class TestStaleCurrent(unittest.TestCase):
+    """A state file naming a model the registry no longer defines (rename/removal)."""
+
+    def manager(self, stored_current):
+        store = MagicMock()
+        store.load.return_value = {"current": stored_current, "last_switch": None, "history": []}
+        return ModelManager(
+            store=store,
+            health_check_fn=MagicMock(return_value=True),
+            wait_port_free_fn=MagicMock(return_value=True),
+            poll_interval=0,
+            wait_vram_idle_fn=MagicMock(return_value=True),
+            models={"only": {"name": "Only", "kind": "process-group", "start": ["bash", "run.sh"],
+                             "cwd": "/tmp", "port": 9999, "health_path": "/health",
+                             "load_timeout_s": 5, "ctx": "1k", "model": "only"}},
+            state_dir=RUNTIME,
+        )
+
+    def test_status_reports_it_instead_of_raising(self):
+        payload = self.manager("vamoose").status()
+        self.assertIsNone(payload["current"])
+        self.assertIsNone(payload["health"])
+        self.assertEqual(payload["stale_current"], "vamoose")
+        self.assertEqual(payload["models"]["only"]["status"], "stopped")
+
+    def test_no_stale_key_when_the_state_agrees_with_the_registry(self):
+        self.assertNotIn("stale_current", self.manager("only").status())
+        self.assertNotIn("stale_current", self.manager(None).status())
+
+    def test_the_api_reports_it_too(self):
+        import app as app_module
+        with patch.object(app_module, "manager", self.manager("vamoose")):
+            response = app_module.app.test_client().get("/api/status")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["stale_current"], "vamoose")
+
+
 class FakeProc:
     def __init__(self, pid=4242):
         self.pid = pid
