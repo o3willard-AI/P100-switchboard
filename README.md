@@ -15,9 +15,9 @@ model runs at a time; this app stops the current one and starts the target.
 ## Why
 
 The 3060 Strata box is being kept powered off to save electricity. The P100 box
-hosts three models — but only one fits in VRAM at a time. This app makes
-switching between them a one-click operation instead of a manual
-`systemctl stop` / `kill` / `bash run.sh` sequence.
+hosts three models — but only one fits in VRAM at a time. The `switchboard`
+CLI makes switching one command instead of a manual `systemctl stop` / `kill` /
+`bash run.sh` sequence; the web page does the same thing for a browser.
 
 ## The three models
 
@@ -182,6 +182,51 @@ Qwen auto-start vs. restore-ordering question is decided.
   (`~/.switchboard/<id>.log`) and each model's `state_dir` live under the same
   runtime directory (`paths.state_root`, default `~/.switchboard`).
 
+## CLI (`switchboard`)
+
+The primary interface — every consumer can run it, and the exit codes make it
+scriptable. Plain text, one record per line, no colours.
+
+```
+switchboard list              # one line per model: id name kind port running|stopped
+switchboard status            # current model, health, per-model status
+switchboard switch <id>       # stop the current model, start <id>, wait for health
+```
+
+Exit codes: `0` switched (including "already current"), `1` unknown model id (or
+a switch already in progress, or an unrecognised failure), `2` the previous
+model would not free its port or its VRAM, `3` the target did not become healthy
+within its `load_timeout_s`, `4` usage error. `4` exists so that a typo in a
+script cannot be read as "port busy".
+
+Install it by putting the repo's `switchboard` on your PATH — it is a plain
+script and a symlink is fine, e.g. `ln -s "$PWD/switchboard" ~/.local/bin/`:
+
+```
+ln -s "$(pwd)/switchboard" ~/.local/bin/switchboard
+switchboard switch q4e && curl -s localhost:8080/v1/models
+```
+
+The CLI drives the same `ModelManager` as the HTTP API, so both agree about what
+is running and the same `models.yaml` decides what exists. Two behaviours worth
+knowing:
+
+- `list` reports the concise binary view (`running|stopped`). A current model
+  that is still loading counts as `stopped` there — `status` shows the exact
+  state (`loading`, `Switching In`, …).
+- A process-group model is stopped by signalling the process group it was
+  *started in*, so only the process that started it can stop it. The web service
+  is long-lived and keeps that handle; every CLI invocation is a fresh process,
+  so **a process-group model started by one `switchboard switch` cannot be
+  stopped by the next one**: that switch stops at exit `2` (the hint names the
+  model, the port and its log; the pid is in the log's first line context and in
+  the process group it leads). systemd units are unaffected — `systemctl` stops
+  `qwen27b` whoever started it.
+
+> **Not yet handled:** cross-process stop. Persisting the started pid (so any
+> switchboard process can stop the model) is a `ModelManager` change, tracked
+> separately from the registry/CLI work.
+
 ## API
 
 - `GET /api/status` → `{current, health, models: {<id>: {name, port, status}}}`
@@ -191,6 +236,7 @@ Qwen auto-start vs. restore-ordering question is decided.
 
 ## Web UI
 
+The same switching, for a browser — a convenience, not the documented path.
 Single page: three model cards (name, status badge, one-click switch button),
 current-model highlight, auto-poll `/api/status` every 5s, and a loading state
 during a switch (the Flash-Next load takes ~5 min — show "loading…" with the
