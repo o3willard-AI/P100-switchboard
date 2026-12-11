@@ -652,6 +652,8 @@ sec_dense() {
       -DGGML_CUDA_COMPRESSION_MODE=size \
       -DGGML_NATIVE=ON \
       -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_USE_PREBUILT_UI=OFF \
+      -DLLAMA_BUILD_UI=OFF \
       -DCMAKE_CXX_COMPILER="$cxx"
     # One nvcc job at a time is already heavy; never more jobs than cores.
     run cmake --build "$LLAMA_BUILD" --target llama-server -j "$(nproc)"
