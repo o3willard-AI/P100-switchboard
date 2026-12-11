@@ -31,9 +31,9 @@ depending on hand-carried state on `infer-p100`.
 - `profile.json` (`/data/qwen4-35b-q4e/profile.json`) — hand-written, machine-specific
   (`exe` path + `env` whitelist).
 - The `Q4E_STATE_DIR` fix — hand-edited into `profile.json["env"]`; **lost on a
-  future `setup.sh` regeneration** (the integration gap found during deploy).
-- Model weights — `/data/*.gguf` (q4e 35 G, flash-next 113 G, inkling2 19 G),
-  source + integrity undocumented.
+  future `setup.sh` regeneration** (see FU-1).
+- Model weights — `/data/*.gguf` and `~/models/*.gguf`, source + integrity
+  undocumented.
 
 **Hardcoded `infer-p100` specifics:**
 
@@ -51,6 +51,10 @@ depending on hand-carried state on `infer-p100`.
   deps → apply patch → build engine → install Strata → download+verify weights →
   generate profiles → install switcher + service → self-test.
 - The model registry is **config** (`models.yaml`), not code.
+- **CLI-first:** the primary interface is a command line (`model-switcher switch
+  <id>`, `model-switcher status`, `model-switcher list`). The web page is a
+  secondary convenience, not the lowest common denominator — every consumer can
+  run a CLI; not every consumer runs a browser.
 
 ## 3. Repository strategy
 
@@ -62,6 +66,8 @@ Third-party deps pinned in an `install-manifest.yaml`:
 
 - `Megla123/Scream-P100 @ bdb2f60` (engine source; our patch's base).
 - `Niko1221/Strata @ c62d5e3` (harness; the serving wrapper that launches the engine).
+- `ggml-org/llama.cpp` Kmic P100 fork (the `llama-server` that serves Qwen3.8-27B)
+  — pin the fork + commit used on `infer-p100`.
 - Weights are **not** versioned: the manifest lists source URL + SHA-256 per file;
   `install.sh` downloads and verifies.
 
@@ -98,36 +104,37 @@ Today `profile.json` is hand-written and machine-specific, and the
 
 - `exe` — the built engine binary path (from the manifest's build location).
 - `env` — `Q4E_SLOT_CTX`, `Q4E_KV_KEEP_TIER_MIB`, `Q4E_KV_MIN_CACHE`, **and**
-  `Q4E_STATE_DIR` (the fix folded in, so a `setup.sh` regen can't drop it).
+  `Q4E_STATE_DIR` (the FU-1 fix folded in, so a `setup.sh` regen can't drop it).
 
 The generator is the one place that knows the engine↔Strata env contract (Strata's
 engine spawn whitelists `profile.json["env"]`, dropping the parent process env —
-see the deploy note). If Strata is ever fixed to inherit-and-override, the
-generator is the single spot to change.
+see FU-1). If Strata is ever fixed to inherit-and-override, the generator is the
+single spot to change.
 
 ## 6. `install.sh` — the core deliverable
 
 One script, idempotent, with a self-test at the end. Sections and the real
 commands each wraps:
 
-1. **Prereq check** — 2× GPU ≥16 GB (`nvidia-smi`), ≥60 GB RAM (`free -g`),
+1. **Prereq check** — 2× GPU ≥16 GB (`nvidia-smi`), ≥58 GB RAM (`free -g`),
    Ubuntu (`lsb_release`), CUDA 12.x (`nvcc --version`), driver, `git`,
    `build-essential`, `g++-13`. Fail loudly with a precise message, don't guess.
-2. **Deps** — clone `Scream-P100 @ bdb2f60` and `Strata @ c62d5e3` from the
-   manifest (clean URLs, no token-in-URL — see credential rules).
+2. **Deps** — clone `Scream-P100 @ bdb2f60`, `Strata @ c62d5e3`, and the
+   `llama.cpp-kmic` fork from the manifest (clean URLs, no token-in-URL).
 3. **Engine** — `bash scripts/patch-q4e-kv-persistence.sh --build` (applies the
    patch idempotently, then runs `engine-q4e/build.sh` with `CUDA=...`).
 4. **Strata** — place the pinned checkout in the model dir; run upstream's
    `setup.sh` (or our generator) for the profile.
 5. **Weights** — download each GGUF per the manifest and verify SHA-256 before
-   proceeding (data-integrity non-negotiable — see conventions).
+   proceeding (data-integrity non-negotiable).
 6. **Profiles** — `scripts/gen-profile.py` writes `profile.json` (exe + env +
    `Q4E_STATE_DIR`).
 7. **Switcher** — `pip install -r requirements.txt`, write `models.yaml` from a
-   template with the local paths, `bash scripts/install-service.sh`.
-8. **Self-test** — switch to each model and hit its `/health`; for the
-   persistent engine, do one chat + stop + confirm a `q4e-state-2` save lands
-   (the exact round-trip we ran live on `infer-p100`).
+   template with the local paths, install the CLI + service
+   (`bash scripts/install-service.sh`).
+8. **Self-test** — `model-switcher switch` each model and hit its `/health`; for
+   the persistent engine, do one chat + stop + confirm a `q4e-state-2` save lands
+   (the exact round-trip run live on `infer-p100`).
 
 Fresh-install rigor (per convention): the self-test must prove the path **verbatim
 on a pristine target** — reset the target's state dir and re-run, not against
@@ -147,22 +154,38 @@ Current known-good set:
 
 | ID | Model | Engine | Notes |
 |----|-------|--------|-------|
-| `qwen27b` | Qwen3.8-27B (dense) | llama-server (systemd) | ~60 s load, full VRAM |
+| `qwen27b` | Qwen3.8-27B (dense, Q5_K_M) | `llama-server` — **`llama.cpp-kmic` fork** (P100 fork + MTP) | ~60 s load, full VRAM, KV-cache q4_0, flash-attn, MTP speculative decoding |
 | `q4e` | Qwen4-35B-A3B (MoE) | q4e (our patched engine) | 3B active, experts offloaded to RAM+SSD; KV-persistent |
-| `flashnext` | Flash-Next (UD-Q4_K_XL) | Strata harness | ~5 min load, 113 G on disk |
+| `flashnext` | Flash-Next 125B (UD-Q4_K_XL) | Strata harness | ~5 min load, 113 G on disk |
+
+**Qwen3.8-27B note (resolved):** the 27B dense model is *not* served by
+Scream-P100 (no engine there for it). It is served by `llama.cpp-kmic`, a
+third-party P100-optimized llama.cpp fork, running `llama-server` with a tuned
+flag set: `-ngl 99` (all layers on GPU), `-fa 1` (flash attention), KV-cache
+quantized to `q4_0`, and **MTP speculative decoding** (`--spec-type draft-mtp`,
+draft model also on GPU). That MTP draft is the main reason it "responds very
+quickly" despite being dense. We did not write an engine for it; we found an
+optimized server and tuned its config (the systemd unit is ours).
+
+**Cross-server switching (resolved):** the switcher already abstracts the
+heterogeneous boundary — `kind: systemd` (llama-server) vs `kind: process-group`
+(Strata/Scream-P100), distinct ports, distinct health paths, per-model load
+timeouts, and the **VRAM-idle wait** (wait for VRAM to fall below the threshold
+before starting the target, because Strata closes its port *before* releasing
+VRAM — starting too early would OOM). The KV persistence (delta prefill) is the
+one *per-engine* optimization and is currently **q4e-only**: llama-server has its
+own slot save/restore (`--slot-save`/`--slot-restore` + `/slots`) that we have
+**not** wired into the switcher, so `qwen27b` still re-prefills fully on switch.
+Wiring that is a natural next optimization.
 
 Open questions for Stephen:
 
-- **Curated vs pluggable?** Do we ship a fixed set we test (the three above),
-  or a fully generic registry any model can be added to by config? My lean:
-  generic registry + a "known-good" list we certify; anything else is
-  "best-effort."
-- **Which MoE models?** The q4e offload design (RAM+SSD for inactive experts) is
-  the class of models that *needs* the 60 GB RAM requirement. Candidates to
-  certify: Qwen3.5-30B-A3B, Mixtral 8x7B, DeepSeek-V2-Lite, GLM MoE. Which do we
-  actually want running in the fleet?
-- **Dense ceiling?** A dense 27B Q4 fits; where's the line where a dense model
-  needs the MoE/offload path instead?
+- **Curated vs pluggable?** Ship a fixed tested set, or a generic registry with a
+  certified list? My lean: generic registry + certified list.
+- **Which MoE models?** The q4e offload design drives the RAM requirement.
+  Candidates to certify: Qwen3.5-30B-A3B, Mixtral 8x7B, DeepSeek-V2-Lite, GLM MoE.
+- **Dense ceiling?** A dense 27B Q4/Q5 fits; where's the line where a dense model
+  needs the offload path?
 
 ## 8. System requirements — discussion
 
@@ -170,33 +193,40 @@ What we know today (from `infer-p100`):
 
 - **GPU:** 2× Tesla P100-PCIE-16GB (Pascal, `sm_60`). No tensor cores; fp16 with
   caveats, no bf16 tensor ops. CUDA 12.x still targets Pascal (dropped in CUDA 13
-  — worth flagging for future-proofing).
-- **RAM:** 60 GB is the line because the MoE path offloads inactive experts to
-  RAM. `infer-p100` is 58 GB — effectively at the boundary. Confirm whether the
-  requirement is "≥60 GB" (headroom for the KV state + OS + a second model's
-  state) or something softer.
-- **Storage:** current weights are ~167 GB total (flash-next alone is 113 G).
-  Fast storage (SSD) recommended for the KV state dir and MoE offload; the state
-  save is CPU-bound by SHA-256 (~150 MB/s) today, so disk speed is not yet the
-  bottleneck but matters as context grows.
-- **Software:** Ubuntu (this box: 24.04-class kernel), CUDA 12.x, driver 580+,
-  `g++-13` for the engine build, Python 3 + Flask for the switcher.
-- **CPU:** enough to SHA-256 the KV state on save/restore (single-threaded ~150 MB/s
-  observed).
+  — flag for future-proofing).
+- **RAM:** recommend **58–60 GB**; we have not measured the real floor, so state
+  the recommendation, not a hard minimum. `infer-p100` is 58 GB and runs the MoE
+  offload comfortably. The MoE path is what *drives* the requirement — inactive
+  experts live in RAM+SSD.
+- **Storage:** measured from `infer-p100` (single 400 GB disk, 226 GB used):
+  - weights — qwen27b 19 G, q4e 35 G, flash-next 113 G, inkling2 19 G ≈ **186 G**;
+  - OS + CUDA 12.4 + build toolchain ≈ **40 G**;
+  - KV state ≈ 2–3 G per full context.
+  - Real minimum (all four models) ≈ **230 G**; **recommend 400 G** for headroom.
+    A leaner set (drop inkling2, already out of the registry) ≈ 210 G. Note this
+    is higher than a naive 175 G estimate because flash-next alone is 113 G.
+- **Software:** Ubuntu (24.04-class kernel), CUDA 12.x, driver 580+, `g++-13`,
+  Python 3 + Flask.
+- **P100-specific:** this whole repo is optimized around the 2× P100. A different
+  card family (different VRAM, tensor cores, architecture) gets its **own repo** —
+  do not stretch this one to cover it.
 
-Open questions:
-
-- Is the target "exactly this class of box" (2× P100, 60 GB, Ubuntu) or a family
-  (any 2×16 GB card pair, any ≥60 GB RAM)?
-- Do we pin Ubuntu + CUDA versions, or support a range?
+Open question: do we pin Ubuntu + CUDA versions, or support a range?
 
 ## 9. Performance requirements — discussion
 
-What we measured live:
+Measured live on `infer-p100`:
 
 - **Load:** qwen27b ~60 s, q4e ~2–3 min, flashnext ~5 min.
 - **KV save:** ~30 KB/position + ~66 MB/conversation; two ~6k-token conversations
-  (683 MB) saved in ~4.5 s, restored in ~3.7 s (SHA-256 ~150 MB/s).
+  (683 MB) saved in ~4.5 s, restored in ~3.7 s.
+- **Per-64 K context (the number to publish):** 64 K positions ≈ **~2 GB** (KV at
+  ~30 KB/position + ~66 MB conversation overhead) ⇒ **~13 s on switch-off
+  (save)** and **~11 s on switch-on (restore)**. Bottleneck is the CPU's SHA-256
+  at ~150 MB/s — *not* the disk (923 MB/s sequential write measured; the box's
+  disk is a QEMU virtio disk backed by the host's M.2 SSD). So a faster SSD buys
+  little while the save is single-threaded SHA-256; parallelizing the hash is the
+  real lever.
 - **Shutdown budget:** ~20 s (Strata's own `QUIT` → second SIGTERM), i.e. ~3 GB
   (~90k saved positions) before a cut-off — a cut-off leaves the previous set
   intact (fail-safe).
@@ -206,29 +236,39 @@ What we measured live:
 Model choice directly drives these:
 
 - Dense 27B: full VRAM resident, full re-prefill on every switch (no persistence
-  benefit), ~60 s load.
+  benefit until llama-server slot save/restore is wired), ~60 s load.
 - MoE 35B-A3B: offload (RAM+SSD pressure), delta prefill on switch (the
   persistence win), but slower cold load and RAM-hungry.
 
 Open questions:
 
-- Is there a target switch latency or RAM budget we're optimizing for (e.g.
-  "sub-30 s switch for a 200k-token context")?
-- Which model mix makes the 60 GB RAM + 32 GB VRAM envelope tight vs comfortable?
+- Is there a target switch latency or RAM budget?
+- Which model mix makes the 58 GB RAM / 32 GB VRAM envelope comfortable vs tight?
 
-## 10. Decisions needed from Stephen
+## 10. Decisions
 
-1. One repo vs split engine-fork repo (rec: one).
-2. Curated model set vs generic registry (rec: generic registry + certified list).
-3. Which MoE models to certify (beyond Qwen4-35B-A3B).
-4. Whether "≥60 GB RAM" is the hard line, and the exact box family we target.
-5. Whether to pin Ubuntu/CUDA versions or support a range.
+Resolved by Stephen (2026-12-10):
 
-## 11. Follow-up items (already flagged)
+1. RAM: recommend 58–60 GB, no hard minimum (floor unmeasured).
+2. Storage: calculate and publish the real numbers (≈230 G all-in, recommend
+   400 G); P100-specific — different cards get a different repo.
+3. Publish per-64 K save/restore seconds so users can budget the harness context
+   window.
+4. CLI-first switching (web page is secondary).
+5. Spec FU-1 and FU-2 (done — `docs/backlog/deployment-follow-ups.md`).
 
-- Strata's engine spawn whitelists `profile.json["env"]` (drops parent env) —
-  either fix upstream or keep the generator as the single workaround. File as a
-  Strata issue.
-- The engine's save/restore stderr (`restored from`, `REFUSED`, `saved`) isn't
-  captured in `~/.model-switcher/q4e.log` — operators can't see persistence
-  status from the normal log.
+Still open:
+
+6. One repo vs split engine-fork repo (rec: one).
+7. Curated model set vs generic registry (rec: generic + certified list).
+8. Which MoE models to certify (beyond Qwen4-35B-A3B).
+9. Whether to pin Ubuntu/CUDA versions or support a range.
+
+## 11. Follow-up items
+
+Spec'd in `docs/backlog/deployment-follow-ups.md`:
+
+- **FU-1** — Strata's engine spawn whitelists `profile.json["env"]` (drops parent
+  env). Fix upstream (inherit-and-override) or keep the generator workaround.
+- **FU-2** — the engine's save/restore stderr (`restored from`, `REFUSED`,
+  `saved`) isn't captured in `~/.model-switcher/q4e.log`.
