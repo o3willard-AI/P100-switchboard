@@ -18,31 +18,69 @@ deps:
     purpose: llama-server for the dense Qwen3.8-27B (MTP speculative decoding)
 
 # weights: Unsloth GGUF quantizations from Hugging Face. Repos and exact
-# file names verified against the HF API on 2026-12-11 (the repo listing
-# matches the file names on infer-p100 — Qwen3.8-27B-UD-Q5_K_M.gguf,
-# Qwen4-35B-A3B-UD-Q4_K_XL-{00001,00002}-of-00002.gguf). SHA-256 values are
-# the files' LFS object ids from the HF API (the canonical content hash
-# of each GGUF blob), so they can be checked with `sha256sum` against the
-# copies already on infer-p100 with no download.
+# file names verified against the HF API (the repo listings match the file
+# names on infer-p100). SHA-256 values below are the BOX's actual hashes
+# (recorded by hashing the live files on infer-p100, 2026-12-11) — not
+# necessarily the HF LFS oids, because the box runs locally-modified
+# weights on two files (see notes inline). A fresh install must reproduce
+# the box's working weights (download, then apply the noted modification
+# step) rather than trust the pristine HF blobs.
 weights:
+  # qwen27b: dense Qwen3.8-27B-UD-Q5_K_M, served by llama.cpp-kmic.
+  # NOTE: the box's file is NOT the pristine HF blob (HF oid would be
+  # e2771d4c10c6b77141552ea7a21631067271f17baf918f46a3cba78495f92e1e).
+  # It was locally modified on the box; the modification step is not yet
+  # identified (suspect: MTP graft for the kmic llama-server's MTP
+  # speculative decoding — verify with the engine owner before depending
+  # on this entry). Hash below is the box's actual file.
   - model: qwen27b
     files:
       - url: https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q5_K_M.gguf
-        sha256: e2771d4c10c6b77141552ea7a21631067271f17baf918f46a3cba78495f92e1e
+        sha256: 2de73110cb254cbf09b54b717578dadff12ef1194e7271527e68202f39ba4bfd
+        note: "box-modified weight — pristine HF blob hashes to the LFS oid above; box hash is what the running llama-server loads"
 
+  # q4e: Qwen4-35B-A3B-UD-Q4_K_XL (2 shards), served by the Scream-P100 q4e
+  # engine with MTP drafting.
+  # NOTE: shard 1 was modified IN PLACE with graft_mtp.py (the MTP blob is
+  # grafted into the GGUF; see engine-q4e/src/gguf_min.cpp in Scream-P100
+  # @ bdb2f60). The box's shard 1 therefore hashes differently from HF
+  # (HF oid df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6).
+  # A fresh install: download both pristine shards, then run graft_mtp.py
+  # in place on shard 1 (same step the box ran) and confirm the result
+  # hashes to the box value. Shard 2 matches the HF blob unmodified.
   - model: q4e
     files:
       - url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-        sha256: df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
+        sha256: c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
+        note: "graft_mtp.py applied in place on the box (MTP blob grafted into shard 1) — download pristine, graft, confirm this hash"
       - url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
         sha256: 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 
-  # flashnext: UD-Q4_K_XL per the models.yaml display name ("Flash-Next
-  # 125B (UD-Q4_K_XL)"). CAVEAT: /data/flash-next/models/ could not be
-  # listed from the authoring host (SSH as sblanken to infer-p100 was
-  # unreachable), so this shard set is reconstructed from the verified
-  # repo listing. Confirm the box actually holds these four files before
-  # relying on this entry for a production install.
+  # q4e auxiliary files (referenced by the engine's profile.json):
+  # - tokenizer (/data/qwen4-35b-q4e/prep/tokenizer, profile.json field
+  #   `tokenizer`): NOT in the Unsloth repo (verified: the HF listing has
+  #   no tokenizer files) — it comes from the q4e prep step, which extracts
+  #   the tokenizer from the base model repo. Recorded here as an
+  #   auxiliary; enumerate + hash the prep/tokenizer files from the box
+  #   before a production install depends on them.
+  # - draft_vocab (/home/sblanken/Scream-P100/engine/data/draft_vocab_sl.bin,
+  #   profile.json args --draft-vocab): ships INSIDE the pinned
+  #   Scream-P100 checkout (engine/data/draft_vocab_sl.bin, 196584 bytes at
+  #   bdb2f60) — no separate download; hash computed from the pinned blob
+  #   so the box copy can be verified against it.
+  # - MTP blob: NOT a separate file. The graft into shard 1 IS the MTP
+  #   data (the engine's --mtp nextn reads the grafted shard).
+  - model: q4e-aux
+    files:
+      - path: /data/qwen4-35b-q4e/prep/tokenizer
+        sha256: "TODO: enumerate + sha256sum the box's prep/tokenizer files"
+        note: "tokenizer, extracted by the q4e prep step from the base Qwen repo (not in the Unsloth GGUF repo)"
+      - path: /home/sblanken/Scream-P100/engine/data/draft_vocab_sl.bin
+        sha256: 3e3fa1a67d8dbe0989ff682758eb9467ee827174ab3471086b6794b81e50620b
+        note: "in the pinned Scream-P100 checkout (engine/data/draft_vocab_sl.bin @ bdb2f60); hash computed from the pinned blob; verify the box copy matches"
+
+  # flashnext: Qwen3.8-Flash-Next-UD-Q4_K_XL (4 shards), Scream engine.
+  # Box-confirmed via the maintainer's hash check (wi-psb-03).
   - model: flashnext
     files:
       - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
@@ -53,3 +91,22 @@ weights:
         sha256: 8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82
       - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf
         sha256: 5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36
+
+  # flashnext auxiliary (the two files wi-psb-02 was missing):
+  # - vision projector: mmproj-BF16.gguf from the same Unsloth repo
+  #   (box size 907 MB matches the repo blob exactly). Referenced via the
+  #   vision path, not shard files.
+  # - MTP draft: mtp-q2_0.gguf at /data/flash-next/prep/ (889 MB). This is
+  #   the Scream-engine draft model — GENERATED at install from the
+  #   Flash-Next weights (MTP layer extraction, same graft family as the
+  #   q4e in-place graft; Scream-P100 prep tooling), not a standalone HF
+  #   download. Recorded with the box hash so a fresh install can verify
+  #   its generation step reproduced the box's file.
+  - model: flashnext-aux
+    files:
+      - url: https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/mmproj-BF16.gguf
+        sha256: b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
+        note: "vision projector (907 MB on the box)"
+      - path: /data/flash-next/prep/mtp-q2_0.gguf
+        sha256: a22206a4d74eafbf31063a84610292535fb3b49af9a339963817fd04aed81e4d
+        note: "MTP draft model (889 MB on the box) — generated at install from the Flash-Next weights via the Scream prep/graft tooling, not downloaded"
