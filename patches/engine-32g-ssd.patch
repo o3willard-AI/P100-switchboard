@@ -1,0 +1,80 @@
+engine-32g's four patch scripts, refreshed against the engine at Megla123/Scream-P100 bdb2f60
+build.sh --32g applies engine-32g/*.py over a copy of engine/; two of their find-and-replace patterns were
+written before upstream refactored the engine and no longer match, so the build dies at section 3.
+  ssd_patch.py: the anchor moved above the arena refill loop (upstream's FNX_ARENA_ALL comment and
+                arena_all_ ? n - 1 - k : k index sit between the loop header and its first line now),
+                and only the injected line is written - the loop's own text is left alone.
+  ssd3f_patch.py: arena_set walks ec.n_pools now, so the anchor carries the pool argument and the
+                block binds the loop variable p instead of ec.arena_pool (same work, right pool).
+No injected SSD logic changes: every rep still writes the text it wrote before, byte for byte.
+
+diff --git a/engine-32g/ssd3f_patch.py b/engine-32g/ssd3f_patch.py
+index 524554b..920685f 100644
+--- a/engine-32g/ssd3f_patch.py
++++ b/engine-32g/ssd3f_patch.py
+@@ -46,23 +46,25 @@ rep("p100_over.hpp",
+     "void p100_dma_ssd_drop(void* h, const std::vector<int>& gs);\n")
+ 
+ # ---------------------------------------------------------------- arena_set: the lent slots' experts down into the RAM tier
++# The anchor carries the pool argument and the loop indentation: arena_set now walks ec.n_pools (the
++# FNX_ARENA_ALL refactor) and the lent slots are per pool, so the block binds the loop variable p rather
++# than ec.arena_pool.
+ rep("engine.cu",
+-    "        arena_slots(ec, from, to, b.st);\n"
+-    "        ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n",
+-    "        if (to > from && ssd_on() && ssd_ram_gib() > 0 && b.dma) {   // ssd3f_patch.py: the lent slots' experts down into the RAM tier first\n"
+-    "            const int p = ec.arena_pool;\n"
+-    "            std::vector<int> own((size_t) (to - from));\n"
+-    "            ck(cudaMemcpy(own.data(), ec.owner + ec.s0[p] + from, own.size() * sizeof(int), cudaMemcpyDeviceToHost), \"ssd: the lent slots' owners\");\n"
+-    "            std::vector<SsdFill> keep;\n"
+-    "            for (int i = from; i < to; ++i)\n"
+-    "                if (const int g = own[(size_t) (i - from)]; g >= 0) {\n"
+-    "                    char* at = ec.pool[p] + (size_t) i * ec.slot_bytes[p];\n"
+-    "                    keep.push_back({g, at, at + ec.dn_off[p], ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]});\n"
+-    "                }\n"
+-    "            p100_dma_ssd_save(b.dma, keep, b.st);\n"
+-    "        }\n"
+-    "        arena_slots(ec, from, to, b.st);\n"
+-    "        ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n")
++    "            arena_slots(ec, p, from, to, b.st);\n"
++    "            ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n",
++    "            if (to > from && ssd_on() && ssd_ram_gib() > 0 && b.dma) {   // ssd3f_patch.py: the lent slots' experts down into the RAM tier first\n"
++    "                std::vector<int> own((size_t) (to - from));\n"
++    "                ck(cudaMemcpy(own.data(), ec.owner + ec.s0[p] + from, own.size() * sizeof(int), cudaMemcpyDeviceToHost), \"ssd: the lent slots' owners\");\n"
++    "                std::vector<SsdFill> keep;\n"
++    "                for (int i = from; i < to; ++i)\n"
++    "                    if (const int g = own[(size_t) (i - from)]; g >= 0) {\n"
++    "                        char* at = ec.pool[p] + (size_t) i * ec.slot_bytes[p];\n"
++    "                        keep.push_back({g, at, at + ec.dn_off[p], ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]});\n"
++    "                    }\n"
++    "                p100_dma_ssd_save(b.dma, keep, b.st);\n"
++    "            }\n"
++    "            arena_slots(ec, p, from, to, b.st);\n"
++    "            ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n")
+ 
+ # ---------------------------------------------------------------- arena_refill: from the RAM tier first
+ rep("engine.cu",
+diff --git a/engine-32g/ssd_patch.py b/engine-32g/ssd_patch.py
+index 2c88eae..3321f0f 100644
+--- a/engine-32g/ssd_patch.py
++++ b/engine-32g/ssd_patch.py
+@@ -182,12 +182,15 @@ rep("engine.cu",
+     "    ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), \"arena: fill list\");\n"
+     "    cache_copy(ec, p, dlist, st);\n"
+     "    }\n")
++# The anchor is the line above the loop (arena_refill's own table copy, unique to it) rather than the loop's first
++# line: upstream's FNX_ARENA_ALL refactor put a comment and an arena_all_ ? n - 1 - k : k index between them, and the
++# program under the loop is the same either way.
+ rep("engine.cu",
+-    "    for (int k = 0; k < n; ++k) {\n"
+-    "        const int i = out[(size_t) k], s = to + k;\n",
++    "    ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), \"arena: tables\");\n"
++    "    for (int k = 0; k < n; ++k) {\n",
++    "    ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), \"arena: tables\");\n"
+     "    std::vector<SsdFill> refill;   // ssd_patch.py: the experts with no host copy, read from the file after the loop\n"
+-    "    for (int k = 0; k < n; ++k) {\n"
+-    "        const int i = out[(size_t) k], s = to + k;\n")
++    "    for (int k = 0; k < n; ++k) {\n")
+ rep("engine.cu",
+     "        ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), \"arena: refill\");\n"
+     "        ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), \"arena: refill\");\n",

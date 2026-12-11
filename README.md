@@ -113,6 +113,30 @@ parked and checkpoint restores, another model refused) and `pics_e2e.py WORK`
 (a picture conversation through Strata's server, saved and restored);
 `make_model_b.py` makes a one-weight-changed model.
 
+## build.sh --32g: the engine-32g SSD patch
+
+`build.sh --32g` copies `engine/` into `build-32g/engine-32g` and runs the four patch scripts in
+`engine-32g/` over that copy before it compiles the split engine. Upstream refactored the engine's
+arena refill loop (the `FNX_ARENA_ALL` pool switch) after `engine-32g/` was written, so two of the
+four scripts' patterns no longer matched the sources at `bdb2f60`: the build died in `ssd_patch.py`
+(`engine.cu: 0 matches, want 1`) with a second stale pattern (`ssd3f_patch.py`) hidden behind the
+first. `patches/engine-32g-ssd.patch` refreshes both anchors against the pinned sources,
+`scripts/patch-engine-32g-ssd.sh` is its only applier, and `install.sh`'s `models` section runs it
+before `build.sh --32g` (idempotent: it skips a checkout that already carries the refresh).
+
+Two things it changes deliberately, both because `arena_set` now walks every pool:
+
+- the `ssd_patch.py` anchor moved above the loop (to the `epd` table copy), so the patch no longer
+  re-states upstream's `const int i = out[(size_t) (arena_all_ ? n - 1 - k : k)]` line — the refactor
+  survives the patch instead of being reverted by it;
+- `ssd3f_patch.py`'s block binds the loop's own `p` instead of declaring `const int p =
+  ec.arena_pool;`, which would shadow it and write the wrong pool's pages under `FNX_ARENA_ALL`, and
+  sits one indent level deeper. The SSD logic itself is unchanged.
+
+The engine build also needs the toolkit and host compiler to agree: `build.sh` refuses a host compiler
+newer than the toolkit accepts (CUDA 12.0-12.3 take gcc 12 at most, 12.4+ take 13), so `install.sh`
+picks `CUDA=/usr/local/cuda-12.*` and the matching `HOSTCXX` rather than always the newest g++.
+
 ## Strata patch: the engine's save/restore lines in the switcher's log
 
 The q4e engine writes what it does with conversations (`restored from …`,
