@@ -152,11 +152,13 @@ Sequencing notes:
 - Docs (7) fold to the very end — Stephen's call: things change during the
   build, conclude all documentation once at the end.
 
-Deferred (not in the build): FU-1's upstream Strata fix (inherit-and-override)
-→ a donation PR to `Niko1221/Strata`, separately.
+Deferred (not in the build): **all upstream contributions** — the engine
+KV-persistence patch donation and FU-1's upstream Strata fix — until the build
+is proven through real-world use.
 
-## Open questions for Stephen
+## Resolved (Stephen, 2026-12-10)
 
-1. Approve the agent mapping (Mark for 1/2/4/5, Mike for 3, Hephaestus for 6)?
-2. Approve Task 3 running in parallel with 1+2?
-3. Confirm FU-1's upstream fix stays deferred (generator is the shipped interim)?
+1. Agent mapping approved (Mark 1/2/4/5, Mike 3, Hephaestus 6).
+2. Task 3 runs in parallel with 1+2.
+3. Defer ALL upstream contributions until proven through real-world use — the
+   generator is the shipped interim for FU-1.

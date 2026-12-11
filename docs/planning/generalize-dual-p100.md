@@ -71,9 +71,10 @@ Third-party deps pinned in an `install-manifest.yaml`:
 - Weights are **not** versioned: the manifest lists source URL + SHA-256 per file;
   `install.sh` downloads and verifies.
 
-This also sets up the "carve out pieces to donate upstream" goal: the generic
-engine persistence is already a self-contained patch; the switcher orchestration
-is ours; the manifest makes the boundary explicit.
+Donation is deferred until the build is proven in real-world use (Stephen,
+2026-12-10). When it is: the generic engine persistence is already a
+self-contained patch; the switcher orchestration stays ours; the manifest makes
+the boundary explicit.
 
 ## 4. Config-driven model registry
 
