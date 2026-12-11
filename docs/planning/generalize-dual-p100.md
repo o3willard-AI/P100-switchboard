@@ -182,8 +182,16 @@ Open questions for Stephen:
 
 - **Curated vs pluggable?** Ship a fixed tested set, or a generic registry with a
   certified list? My lean: generic registry + certified list.
-- **Which MoE models?** The q4e offload design drives the RAM requirement.
-  Candidates to certify: Qwen3.5-30B-A3B, Mixtral 8x7B, DeepSeek-V2-Lite, GLM MoE.
+- **Which MoE models?** The q4e engine is written specifically for
+  Qwen4-35B-A3B (arch-specific GGUF reader + MTP blob), so "easy to add" = the
+  same Qwen MoE family, not arbitrary MoE. Candidates, easiest first:
+  - Qwen3-30B-A3B (30.5B / 3.3B active, 128 experts / 8, 48 layers) — same arch
+    as Qwen4-35B-A3B; needs dims + expert-count changes, not a new engine.
+  - Qwen3-Next-80B-A3B (80B / 3B, 512 / 10) — same family but hybrid attention
+    (Gated DeltaNet + Gated Attention); harder (new attention path + 80B offload).
+  - Qwen3-235B-A22B — 22B active, too big for 32 GB VRAM; skip.
+  - Mixtral / DeepSeek-V2-Lite / OLMoE — a different MoE arch; a new engine, not
+    "easy."
 - **Dense ceiling?** A dense 27B Q4/Q5 fits; where's the line where a dense model
   needs the offload path?
 
@@ -199,12 +207,12 @@ What we know today (from `infer-p100`):
   offload comfortably. The MoE path is what *drives* the requirement — inactive
   experts live in RAM+SSD.
 - **Storage:** measured from `infer-p100` (single 400 GB disk, 226 GB used):
-  - weights — qwen27b 19 G, q4e 35 G, flash-next 113 G, inkling2 19 G ≈ **186 G**;
+  - weights — qwen27b 19 G, q4e 35 G, flash-next 113 G ≈ **167 G**
+    (inkling2 dropped entirely — its reasoning was out of control for coding);
   - OS + CUDA 12.4 + build toolchain ≈ **40 G**;
   - KV state ≈ 2–3 G per full context.
-  - Real minimum (all four models) ≈ **230 G**; **recommend 400 G** for headroom.
-    A leaner set (drop inkling2, already out of the registry) ≈ 210 G. Note this
-    is higher than a naive 175 G estimate because flash-next alone is 113 G.
+  - Real minimum (three models) ≈ **210 G**; **recommend 400 G** for headroom.
+    Higher than a naive 175 G estimate because flash-next alone is 113 G.
 - **Software:** Ubuntu (24.04-class kernel), CUDA 12.x, driver 580+, `g++-13`,
   Python 3 + Flask.
 - **P100-specific:** this whole repo is optimized around the 2× P100. A different
@@ -249,20 +257,21 @@ Open questions:
 
 Resolved by Stephen (2026-12-10):
 
-1. RAM: recommend 58–60 GB, no hard minimum (floor unmeasured).
-2. Storage: calculate and publish the real numbers (≈230 G all-in, recommend
+1. Drop Inkling 2 Mini entirely (reasoning out of control for coding work).
+2. RAM: recommend 58–60 GB, no hard minimum (floor unmeasured).
+3. Storage: calculate and publish the real numbers (≈210 G all-in, recommend
    400 G); P100-specific — different cards get a different repo.
-3. Publish per-64 K save/restore seconds so users can budget the harness context
+4. Publish per-64 K save/restore seconds so users can budget the harness context
    window.
-4. CLI-first switching (web page is secondary).
-5. Spec FU-1 and FU-2 (done — `docs/backlog/deployment-follow-ups.md`).
+5. CLI-first switching (web page is secondary).
+6. Spec FU-1 and FU-2 (done — `docs/backlog/deployment-follow-ups.md`).
 
 Still open:
 
-6. One repo vs split engine-fork repo (rec: one).
-7. Curated model set vs generic registry (rec: generic + certified list).
-8. Which MoE models to certify (beyond Qwen4-35B-A3B).
-9. Whether to pin Ubuntu/CUDA versions or support a range.
+7. One repo vs split engine-fork repo (rec: one).
+8. Curated model set vs generic registry (rec: generic + certified list).
+9. Certify Qwen3-30B-A3B as the second q4e model (candidate identified).
+10. Whether to pin Ubuntu/CUDA versions or support a range.
 
 ## 11. Follow-up items
 
