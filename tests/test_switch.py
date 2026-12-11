@@ -396,12 +396,12 @@ class TestPersistentServiceUnit(unittest.TestCase):
 
     def test_unit_file_exists_with_required_directives(self):
         from pathlib import Path
-        unit = Path(__file__).parent.parent / "systemd" / "model-switcher.service"
-        self.assertTrue(unit.exists(), "systemd/model-switcher.service missing")
+        unit = Path(__file__).parent.parent / "systemd" / "switchboard.service"
+        self.assertTrue(unit.exists(), "systemd/switchboard.service missing")
         text = unit.read_text()
         for directive in (
             "ExecStart=/usr/bin/python3 app.py",
-            "WorkingDirectory=%h/model-switcher",
+            "WorkingDirectory=%h/switchboard",
             "Restart=on-failure",
             "WantedBy=default.target",
         ):
@@ -410,7 +410,7 @@ class TestPersistentServiceUnit(unittest.TestCase):
     def test_unit_does_not_autostart_models_or_use_user_flag(self):
         from pathlib import Path
         text = (Path(__file__).parent.parent / "systemd"
-                / "model-switcher.service").read_text()
+                / "switchboard.service").read_text()
         # No --user flag (it IS a user unit) and no model-start hook.
         self.assertNotIn("--user", text)
         self.assertNotIn("ExecStartPre", text)

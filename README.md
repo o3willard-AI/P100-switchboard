@@ -123,12 +123,26 @@ The switcher runs as a persistent user unit (not a transient
 bash scripts/install-service.sh
 ```
 
-This copies `systemd/model-switcher.service` to
-`~/.config/systemd/user/`, runs `systemctl --user daemon-reload`, and
-`systemctl --user enable --now model-switcher`. Idempotent — re-running
-is safe. Uses `/usr/bin/python3` (Flask is preinstalled there; no venv,
-no pip installs). The unit only serves the UI — it does NOT auto-start
-any model.
+This renders `systemd/switchboard.service` into
+`~/.config/systemd/user/switchboard.service` (WorkingDirectory pointed at this
+checkout, `ExecStart=<python3> app.py`, and `SWITCHBOARD_CONFIG` when the
+registry lives outside the checkout), runs `systemctl --user daemon-reload`, and
+`systemctl --user enable --now switchboard`. Idempotent — re-running is safe.
+It is the unit's only renderer: `install.sh` calls it. Uses `/usr/bin/python3`
+(Flask is preinstalled there; no venv, no pip installs). The unit only serves
+the UI — it does NOT auto-start any model.
+
+On a box that still runs the old name, install the new unit first and then
+retire the old one (the installer prints the reminder):
+
+```bash
+systemctl --user disable --now model-switcher   # after :9000 answers
+```
+
+A fresh box does not need this section by hand: `bash install.sh` runs it (see
+RUN.md). The script is the whole path — prerequisites, pinned deps, both
+Scream-P100 models, `llama-server`, the engine patch, `profile.json` and this
+unit — and `bash install.sh --self-test` proves it by switching every model.
 
 ### Reboot behavior
 
