@@ -182,16 +182,11 @@ Open questions for Stephen:
 
 - **Curated vs pluggable?** Ship a fixed tested set, or a generic registry with a
   certified list? My lean: generic registry + certified list.
-- **Which MoE models?** The q4e engine is written specifically for
-  Qwen4-35B-A3B (arch-specific GGUF reader + MTP blob), so "easy to add" = the
-  same Qwen MoE family, not arbitrary MoE. Candidates, easiest first:
-  - Qwen3-30B-A3B (30.5B / 3.3B active, 128 experts / 8, 48 layers) — same arch
-    as Qwen4-35B-A3B; needs dims + expert-count changes, not a new engine.
-  - Qwen3-Next-80B-A3B (80B / 3B, 512 / 10) — same family but hybrid attention
-    (Gated DeltaNet + Gated Attention); harder (new attention path + 80B offload).
-  - Qwen3-235B-A22B — 22B active, too big for 32 GB VRAM; skip.
-  - Mixtral / DeepSeek-V2-Lite / OLMoE — a different MoE arch; a new engine, not
-    "easy."
+- **Which MoE models?** Resolved: none for now. The q4e engine is
+  arch-specific to Qwen4-35B-A3B, and every same-family candidate (Qwen3-30B-A3B,
+  Qwen3-Next-80B-A3B) is older and less capable despite comparable-or-higher
+  parameter counts. Revisit when a frontier-class curated MoE appears that fits
+  the 32 GB VRAM + offload envelope."
 - **Dense ceiling?** A dense 27B Q4/Q5 fits; where's the line where a dense model
   needs the offload path?
 
@@ -265,13 +260,15 @@ Resolved by Stephen (2026-12-10):
    window.
 5. CLI-first switching (web page is secondary).
 6. Spec FU-1 and FU-2 (done — `docs/backlog/deployment-follow-ups.md`).
+7. One repo (not split) — the engine change stays a patch, donate it upstream.
+8. Generic registry + a certified list.
+9. No new MoE models now — candidates are older/less capable; revisit frontier
+   MoEs as they emerge.
+10. Rename the public repo to `P100-switchboard` (telephone-switchboard homage).
 
 Still open:
 
-7. One repo vs split engine-fork repo (rec: one).
-8. Curated model set vs generic registry (rec: generic + certified list).
-9. Certify Qwen3-30B-A3B as the second q4e model (candidate identified).
-10. Whether to pin Ubuntu/CUDA versions or support a range.
+11. Whether to pin Ubuntu/CUDA versions or support a range.
 
 ## 11. Follow-up items
 
