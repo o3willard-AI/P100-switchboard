@@ -672,8 +672,11 @@ sec_dense() {
   install_unit_file "systemd/llama-server.service" "llama-server.service"
   if [[ $DRY_RUN -eq 0 && $NO_SERVICE -eq 0 ]]; then
     systemctl --user daemon-reload
-    systemctl --user enable --now llama-server || die "could not enable llama-server.service"
-    ok "llama-server.service enabled (:1234)"
+    # Enable for boot, but do NOT start it now: the switcher starts models on
+    # demand, and a pre-started llama-server holds VRAM that trips the switcher's
+    # VRAM-idle wait (and the self-test's first switch).
+    systemctl --user enable llama-server || die "could not enable llama-server.service"
+    ok "llama-server.service enabled for boot (:1234; the switcher starts it)"
   elif [[ $NO_SERVICE -eq 1 ]]; then
     todo "unit written but not enabled (--no-service)"
   fi
