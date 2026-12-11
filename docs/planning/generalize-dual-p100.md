@@ -208,8 +208,11 @@ What we know today (from `infer-p100`):
   - KV state ≈ 2–3 G per full context.
   - Real minimum (three models) ≈ **210 G**; **recommend 400 G** for headroom.
     Higher than a naive 175 G estimate because flash-next alone is 113 G.
-- **Software:** Ubuntu (24.04-class kernel), CUDA 12.x, driver 580+, `g++-13`,
-  Python 3 + Flask.
+- **Software (pinned by NVIDIA's Pascal deprecation, not our choice):** CUDA
+  ≤ 12.9 (12.9 is the last toolkit that targets Pascal; 13.0 drops sm_60/6.1),
+  driver **branch 580** (the final branch supporting pre-CC-7.5 GPUs, LTS through
+  ~mid-2028), Ubuntu 24.04 (kernel 6.8), `g++-13`, Python 3 + Flask. There is
+  effectively no "range": Pascal's EOL caps both the toolkit and the driver.
 - **P100-specific:** this whole repo is optimized around the 2× P100. A different
   card family (different VRAM, tensor cores, architecture) gets its **own repo** —
   do not stretch this one to cover it.
@@ -268,7 +271,8 @@ Resolved by Stephen (2026-12-10):
 
 Still open:
 
-11. Whether to pin Ubuntu/CUDA versions or support a range.
+11. (Resolved) Pin CUDA 12.x (12.4 tested, 12.9 ceiling) + driver 580 + Ubuntu
+    24.04. No range — Pascal's deprecation already caps the toolkit and driver.
 
 ## 11. Follow-up items
 
