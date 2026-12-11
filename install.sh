@@ -384,19 +384,27 @@ verify_aux_file() {  # verify_aux_file <path> <sha256> <label> [note]
 
 cuda_env_for_engines() {
   # toolchain.sh (build.sh, engine-q4e/build.sh) refuses a host compiler newer
-  # than the toolkit accepts: g++-13 needs 12.4+. Prefer the newest local 12.x,
-  # the way the box does.
-  local toolkit
-  toolkit="$(find /usr/local -maxdepth 1 -type d -name 'cuda-12.*' -printf '%p\n' 2>/dev/null | sort -V | tail -1 || true)"
+  # than the toolkit accepts, and that ceiling moves with the CUDA version:
+  # 12.0-12.3 take gcc 12 at most, 12.4+ take 13. So pick by toolkit version
+  # rather than always preferring the newest g++ (build.sh --32g on CUDA 12.0
+  # otherwise dies with "g++-13 is gcc 13, CUDA 12.0 takes gcc 12 at most").
+  local toolkit ver major minor hostcxx
+  local -a roots
+  read -r -a roots <<< "${CUDA_ROOTS:-/usr/local}"   # overridable so a test can pin the toolkit
+  toolkit="$(find "${roots[@]}" -maxdepth 1 -type d -name 'cuda-12.*' -printf '%p\n' 2>/dev/null | sort -V | tail -1 || true)"
   if [[ -n "$toolkit" ]]; then
     export CUDA="$toolkit"
     ok "engine builds use CUDA=$CUDA"
   else
     warn "no /usr/local/cuda-12.*: engine builds will use nvcc from PATH, which may refuse g++-13"
   fi
-  if have g++-13; then
-    export HOSTCXX="${HOSTCXX:-g++-13}"
+  ver="${toolkit##*/cuda-}"; major="${ver%%.*}"; minor="${ver#*.}"; minor="${minor%%.*}"
+  if [[ "$major" == 12 && "$minor" != "" && "$minor" -lt 4 ]]; then hostcxx="g++-12"; else hostcxx="g++-13"; fi
+  if have "$hostcxx"; then
+    export HOSTCXX="${HOSTCXX:-$hostcxx}"
     ok "engine builds use HOSTCXX=$HOSTCXX"
+  elif have g++-13; then
+    warn "only g++-13 is installed and CUDA ${ver:-?} refuses it (12.4+ takes 13): install g++-12"
   fi
 }
 
@@ -535,8 +543,13 @@ sec_models() {
   # FU-2: the engine writes its save/restore lines to its own log file; this patch puts them on the server's
   # stdout, which is the log the switcher tees. Strata is Python, so there is nothing to rebuild.
   local -a strata_patch=(bash "$REPO_DIR/scripts/patch-strata-stderr.sh" "$Q4E_DATA/strata-v0.2.9")
+  # build.sh --32g runs engine-32g/'s four patch scripts over its copy of engine/; two of their patterns
+  # are older than the engine's refill-loop/arena_set refactor, so the build dies at section 3 without
+  # this (wi-psb-07). Before the build, on the checkout that build reads.
+  local -a ssd_patch=(bash "$REPO_DIR/scripts/patch-engine-32g-ssd.sh" "$SCREAM")
 
   if [[ $DRY_RUN -eq 1 ]]; then
+    say "   would run: ${ssd_patch[*]}"
     say "   would run: (cd $SCREAM && ${engines_cmd[*]})"
     while IFS= read -r spec; do
       models_argv "$spec"
@@ -548,6 +561,8 @@ sec_models() {
   [[ -f "$SCREAM/setup.sh" ]] || die "no $SCREAM/setup.sh — run the deps section first"
 
   cuda_env_for_engines
+  say "   ${ssd_patch[*]}"
+  "${ssd_patch[@]}"
 
   # setup.sh builds no engines itself ("everything the engine needs besides
   # itself — run build.sh first"), and flash-next's 64 GB profile runs
