@@ -532,6 +532,9 @@ sec_models() {
   step "3/8 models (setup.sh: q4e + flash-next)"
   local spec data
   local -a engines_cmd=(bash build.sh --32g)
+  # FU-2: the engine writes its save/restore lines to its own log file; this patch puts them on the server's
+  # stdout, which is the log the switcher tees. Strata is Python, so there is nothing to rebuild.
+  local -a strata_patch=(bash "$REPO_DIR/scripts/patch-strata-stderr.sh" "$Q4E_DATA/strata-v0.2.9")
 
   if [[ $DRY_RUN -eq 1 ]]; then
     say "   would run: (cd $SCREAM && ${engines_cmd[*]})"
@@ -539,6 +542,7 @@ sec_models() {
       models_argv "$spec"
       say "   would run: (cd $SCREAM && ${MODELS_ARGV[*]})"
     done < <(models_specs)
+    say "   would run: ${strata_patch[*]}"
     return 0
   fi
   [[ -f "$SCREAM/setup.sh" ]] || die "no $SCREAM/setup.sh — run the deps section first"
@@ -568,6 +572,8 @@ sec_models() {
   done < <(models_specs)
 
   verify_strata
+  say "   ${strata_patch[*]}"
+  "${strata_patch[@]}"
   verify_aux_files
 }
 

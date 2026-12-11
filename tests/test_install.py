@@ -177,8 +177,10 @@ class TestManifestWiring(unittest.TestCase):
         text = INSTALL.read_text()
         # setup.sh installs Strata; the script checks the result against the pin,
         # and the manifest's on-box path: entries get their own hash check.
-        self.assertIn("\n  verify_strata\n  verify_aux_files", text,
-                      "the models section must verify both Strata and the aux files")
+        # wi-psb-06 put the Strata stderr patch between them; both checks must
+        # still run, in that order.
+        order = [text.index("  verify_strata\n"), text.index("  verify_aux_files\n")]
+        self.assertEqual(order, sorted(order), "verify Strata, then the aux files")
 
 
 class TestSwitcherSection(unittest.TestCase):

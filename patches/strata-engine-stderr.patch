@@ -1,0 +1,292 @@
+Strata serve: the engine's conversation-persistence lines into a supervisor's log (FU-2) against Niko1221/Strata c62d5e3
+commits: c62d5e3 
+
+diff --git a/serve/engine_status.py b/serve/engine_status.py
+new file mode 100644
+index 000000000..f85c2c361
+--- /dev/null
++++ b/serve/engine_status.py
+@@ -0,0 +1,92 @@
++"""serve/engine_status.py - the engine's conversation persistence, said on this process's stdout (FU-2).
++
++The engine's stderr goes to the log FILE the config names ("log": the same file the start narrator and the
++Monitor read - `StrataEngine` starts the engine with `stderr=self.log`). A supervisor that sees only this
++server's output never saw what the engine says about saving and restoring: "restored from ... in 4442 ms: 7 of
++7", "7 conversation(s) saved in ... in 4072 ms", "ERROR: the saved conversations ... are REFUSED", "no saved
++conversations in ...: a clean start". The P100 Switchboard switcher tees this server's stdout into
++~/.switchboard/<model>.log and knows nothing else, so an operator reading that log could not tell whether a
++restore happened, whether a save was cut off, or whether an old-format set was refused.
++
++This follows that file for the life of the server - the same shape as `echo_requests` - and re-states those
++lines on stdout, behind the server's own "[strata] " marker so an existing grep finds them.
++
++Only the persistence lines are re-stated. The engine's stderr also carries one summary per request (679 of the
++1159 lines of a measured q4e log) and the start narrative; `narrate_start` and the opt-in `echo_requests`
++already put what matters from those on stdout. The engine's stdin/stdout token protocol is not touched: this
++reads a file and writes to the server's own stdout.
++
++    python -m unittest serve.test_engine_status
++"""
++from __future__ import annotations
++
++import os
++import re
++import threading
++import time
++
++# The vocabulary of the engine's persistence (q4e_serve.cpp), as measured in a real q4e engine log: a restore at
++# startup, a save at QUIT / SIGTERM / the end of stdin, a set of an older format, a refused set, and nothing to
++# save. Deliberately not "conversation": every parked slot says "conversation" too, and those are not status.
++STATUS_LINE = re.compile(
++    r"conversation\(s\) saved"          # "7 conversation(s) saved in ... in 4072 ms"
++    r"|no conversations to save"        # "no conversations to save; ... kept as it was"
++    r"|no saved conversations"          # "no saved conversations in ...: a clean start"
++    r"|saved conversations"             # "ERROR: the saved conversations in ... are REFUSED: ..."
++    r"|restored from"                   # "restored from ... in 4442 ms: 7 of 7 conversations: ..."
++    r"|REFUSED"
++    r"|older format"                    # "... is of the older format q4e-state-2 (it cannot come back) ..."
++    r"|saving the conversations")       # "QUIT: saving the conversations in ..." / "SIGTERM: saving ..."
++
++_following: set[str] = set()
++_following_lock = threading.Lock()
++
++
++def start(log_path: str, offset: int | None = None, interval: float = 0.2) -> threading.Thread | None:
++    """Follow `log_path` from `offset` (default: its current end) and re-state the engine's persistence lines on
++    stdout. One follower per path: an engine that is restarted in this server appends to the same file, so the
++    first follower keeps reading it - the same rule `echo_requests` follows with its own set. Returns the thread,
++    or None when a follower is already on that path (or there is no log at all: a supervisor that sees this
++    process's stdout gets nothing to read from)."""
++    if not log_path:
++        return None
++    key = os.path.abspath(log_path)
++    with _following_lock:
++        if key in _following:
++            return None
++        _following.add(key)
++    thread = threading.Thread(target=follow, args=(log_path, offset, interval),
++                              name="strata-engine-status", daemon=True)
++    thread.start()
++    return thread
++
++
++def follow(log_path: str, offset: int | None = None, interval: float = 0.2) -> None:
++    """The follower body: read whatever was appended since the last read and print the persistence lines in it.
++
++    Never raises. A log that was rotated away, deleted or is unreadable for a moment is waited for, not
++    abandoned - the engine writes it again at the next start, and the follower is the only thing that reports
++    those lines to a supervisor. Only whole lines are printed, so half a line (the engine writes text, not
++    records) is not said twice with garbage in the middle.
++    """
++    if offset is None:
++        try:
++            offset = os.path.getsize(log_path)
++        except OSError:
++            offset = 0
++    pos = offset
++    while True:
++        try:
++            with open(log_path, "rb") as f:
++                f.seek(pos)
++                chunk = f.read()
++        except OSError:
++            chunk = b""
++        if chunk:
++            cut = chunk.rfind(b"\n") + 1
++            if cut:
++                pos += cut
++                for line in chunk[:cut].decode("utf-8", "replace").splitlines():
++                    if STATUS_LINE.search(line):
++                        print(f"[strata] {line}", flush=True)
++        time.sleep(interval)
+diff --git a/serve/server.py b/serve/server.py
+index 768f6bcc3..9b4aa30ca 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -82,6 +82,7 @@ from serve import owner_guard  # noqa: E402
+ from serve import launch_identity  # noqa: E402
+ from serve import logit_bias as bias_api  # noqa: E402
+ from serve import lifeline  # noqa: E402
++from serve import engine_status  # noqa: E402
+ from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+ from serve import responses as responses_api  # noqa: E402
+ from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+@@ -1054,6 +1055,9 @@ class StrataEngine:
+             if os.environ.get("STRATA_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
+                 _echoing.add(os.path.abspath(log))
+                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
++            # FU-2: the engine's save/restore lines are written to this FILE, and a supervisor that sees only
++            # this process's stdout (the P100 switchboard tees it into ~/.switchboard/<model>.log) never saw them
++            engine_status.start(log, os.path.getsize(log))
+         if log:                                          # #779: when an engine started (a crash report has the time)
+             try:
+                 self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
+diff --git a/serve/test_engine_status.py b/serve/test_engine_status.py
+new file mode 100644
+index 000000000..6d6530d4c
+--- /dev/null
++++ b/serve/test_engine_status.py
+@@ -0,0 +1,163 @@
++"""serve/engine_status.py: the engine's save/restore lines reach a supervisor's log (FU-2).
++
++    python -m unittest serve.test_engine_status
++
++The lines in the first two tests are copied from a real q4e engine log (1159 lines), and the rest drive the
++follower against a file that grows the way the engine writes one. No GPU, no engine, no server.
++"""
++from __future__ import annotations
++
++import io
++import os
++import tempfile
++import threading
++import time
++import unittest
++from contextlib import contextmanager
++from pathlib import Path
++from unittest import mock
++
++from serve import engine_status
++
++# The persistence vocabulary: one of each, as q4e_serve.cpp writes them.
++STATUS = [
++    "q4e serve: SIGTERM: saving the conversations in /home/u/.switchboard/state/q4e",
++    "q4e serve: QUIT: saving the conversations in /home/u/.switchboard/state/q4e",
++    "q4e serve: 7 conversation(s) saved in /home/u/.switchboard/state/q4e/state in 4072 ms",
++    "q4e serve: no conversations to save; /home/u/.switchboard/state/q4e kept as it was",
++    "q4e serve: no saved conversations in /home/u/.switchboard/state/q4e: a clean start",
++    "q4e serve: restored from /home/u/.switchboard/state/q4e/state in 4442 ms: 7 of 7 conversations: slot 0's "
++    "8579 positions, 6 parked (3.1 GB a card), 0 not restored, 0 refused",
++    "q4e serve: /home/u/.switchboard/state/q4e/state is of the older format q4e-state-2 (it cannot come back): "
++    "the save replaces it",
++    "q4e serve: ERROR: the saved conversations in /home/u/.switchboard/state/q4e/state are REFUSED: saved "
++    "conversations: format q4e-state-2, not q4e-state-3 (an older engine's: it cannot come back; the next save "
++    "replaces it). A clean start",
++]
++
++# Everything else the engine writes to stderr: one summary per request, the start narrative, parked slots.
++NOT_STATUS = [
++    "q4e serve: prompt 300 = 0 reused + 300 read in 812 ms (369.5 tok/s), 128 generated in 4210 ms (30.4 tok/s), "
++    "4 windows, drafts 51 of 128, stop",
++    "q4e: layers 0-3 loaded",
++    "q4e serve: loaded in 51.2 s, spec 4, lookup 8, max context 65536",
++    "q4e: K/V: 0.5 GB free on the cards, 12.7 GB pooled keys, 4 slots (3.1 GB each beside slot 0), 0.4 GB kept",
++    "q4e: slot 0's conversation (8579 tokens, its prompt, 294.1 MB a card) parked in 118 ms; 6 parked, 18.6 GB",
++    "q4e serve: a parked conversation (8579 tokens) into slot 0 for the next prompt",
++    "q4e: expert cache 96 slots, 96 experts, 61.2 GB",
++    "[strata] restarting the engine (attempt 2 of 3)",
++]
++
++
++@contextmanager
++def captured():
++    """Whatever the followers print while this is open. They print from their own threads, so sys.stdout is
++    replaced rather than bound: `print` looks it up on every call."""
++    buf = io.StringIO()
++    with mock.patch("sys.stdout", buf):
++        yield buf
++
++
++def wait_for(what, seconds=5.0):
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        if what():
++            return True
++        time.sleep(0.02)
++    return what()
++
++
++class Vocabulary(unittest.TestCase):
++
++    def test_persistence_lines_are_recognised(self):
++        for line in STATUS:
++            self.assertTrue(engine_status.STATUS_LINE.search(line), "not recognised: %r" % line)
++
++    def test_everything_else_is_left_alone(self):
++        for line in NOT_STATUS:
++            self.assertIsNone(engine_status.STATUS_LINE.search(line), "wrongly matched: %r" % line)
++
++
++class Follower(unittest.TestCase):
++    """Each test follows a file of its own: start() remembers the paths it follows, so a shared one would make
++    the second test a no-op without saying so."""
++
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="strata-engine-status-")
++        self.seq = 0
++
++    def path(self, text=""):
++        self.seq += 1
++        p = Path(self.dir) / ("q4e-%d-%d.log" % (os.getpid(), self.seq))
++        if text:
++            p.write_text(text, encoding="utf-8")
++        return str(p)
++
++    def follow_in_a_thread(self, log, offset=None, interval=0.02):
++        t = threading.Thread(target=engine_status.follow, args=(log, offset, interval), daemon=True)
++        t.start()
++        return t
++
++    def test_nothing_is_said_while_nothing_is_written(self):
++        log = self.path("q4e: layers 0-3 loaded\n")
++        with captured() as out:
++            self.follow_in_a_thread(log, os.path.getsize(log))
++            time.sleep(0.2)
++        self.assertEqual(out.getvalue(), "")
++
++    def test_an_appended_status_line_is_said_behind_the_server_marker(self):
++        log = self.path("q4e: layers 0-3 loaded\n")
++        with captured() as out:
++            engine_status.start(log, os.path.getsize(log))
++            time.sleep(0.1)
++            with open(log, "a", encoding="utf-8") as f:
++                f.write(NOT_STATUS[0] + "\n")
++                f.write(STATUS[2] + "\n")
++            self.assertTrue(wait_for(lambda: "conversation(s) saved" in out.getvalue()))
++            said = out.getvalue().splitlines()
++        self.assertEqual(said, ["[strata] " + STATUS[2]])
++
++    def test_the_offset_decides_where_reading_starts(self):
++        # 0: the line that was already there when the server started, which is what a supervisor never saw.
++        log = self.path(STATUS[4] + "\n")
++        with captured() as out:
++            engine_status.start(log, 0)
++            self.assertTrue(wait_for(lambda: "a clean start" in out.getvalue()))
++        self.assertEqual(out.getvalue().splitlines(), ["[strata] " + STATUS[4]])
++
++    def test_a_log_that_is_not_there_yet_is_waited_for(self):
++        log = self.path()
++        with captured() as out:
++            engine_status.start(log, 0)
++            time.sleep(0.1)
++            Path(log).write_text(STATUS[0] + "\n", encoding="utf-8")
++            self.assertTrue(wait_for(lambda: "saving the conversations" in out.getvalue()))
++
++    def test_a_half_written_line_is_not_said_twice(self):
++        log = self.path()
++        with captured() as out:
++            engine_status.start(log, 0)
++            time.sleep(0.1)
++            with open(log, "a", encoding="utf-8") as f:
++                f.write(STATUS[2][:30])                  # the engine is mid-line
++                f.flush()
++            time.sleep(0.15)
++            self.assertEqual(out.getvalue(), "", "said a line that was not finished")
++            with open(log, "a", encoding="utf-8") as f:
++                f.write(STATUS[2][30:] + "\n")
++            self.assertTrue(wait_for(lambda: "conversation(s) saved" in out.getvalue()))
++            self.assertEqual(out.getvalue().splitlines(), ["[strata] " + STATUS[2]])
++
++    def test_one_follower_per_path(self):
++        log = self.path()
++        first = engine_status.start(log, 0)
++        self.assertIsNotNone(first)
++        assert first is not None                                  # for the type checker
++        self.assertTrue(first.daemon, "the follower must not hold the server open")
++        self.assertIsNone(engine_status.start(log, 0), "a second follower was started for the same file")
++        self.assertIsNone(engine_status.start("", 0), "no log at all: there is nothing to follow")
++        self.assertIsNotNone(engine_status.start(log + ".other", 0))
++
++
++if __name__ == "__main__":
++    unittest.main()

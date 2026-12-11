@@ -36,7 +36,7 @@ generalization plan) so a `setup.sh` regen can never drop it again.
 `/proc/<pid>/environ` shows `Q4E_STATE_DIR`, and a stop lands a `q4e-state-2` save
 (the exact round-trip run on `infer-p100`).
 
-## FU-2 — The engine's save/restore stderr is not captured in the switcher log
+## FU-2 — FIXED (wi-psb-06): the engine's save/restore stderr is not captured in the switcher log
 
 **Where:** `P100-switchboard` (log capture) or upstream Strata (stderr routing).
 
@@ -54,9 +54,32 @@ whether a save was cut off, or whether an old-format set was refused — the exa
 signals that matter when a switch misbehaves. Today they must ssh in and inspect
 the state dir by hand.
 
-**Fix:** route the engine's stderr into the server's stdout (so it flows into the
-existing log tee), or capture the engine's stderr separately into
-`~/.model-switcher/q4e.log`.
+**Fix (shipped):** `patches/strata-engine-stderr.patch` +
+`scripts/patch-strata-stderr.sh`, applied by `install.sh`'s `models` section. The
+exact drop is `StrataEngine.__init__` (`serve/server.py`), which opens the config's
+`log` file and passes it as the engine's `stderr` — the file the start narrator
+reads, not the stdout the switcher tee's. The patch adds `serve/engine_status.py`,
+which follows that file and re-states the persistence lines on the server's stdout
+behind the `[strata] ` marker, exactly as `narrate_start` and `echo_requests`
+already do. The engine's stdin/stdout token protocol is untouched (nothing reads a
+pipe differently), and no dependency is added.
+
+**Evidence (infer-p100, 11 Dec):** the switcher's `q4e.log` held 0 persistence
+lines before (709 KB) against 3 save/restore lines in the engine's own
+`/data/qwen4-35b-q4e/logs/q4e.log`. With `StrataEngine` started from the patched
+checkout and stdout redirected the way `ModelManager.start()` does, the log gains
+`[strata] q4e serve: SIGTERM: saving the conversations …` and
+`[strata] q4e serve: 7 conversation(s) saved … in 31 ms`; the same driver on the
+unpatched checkout gains none (2 vs 0). `serve/test_engine_status.py` (shipped in
+the patch, runs without a GPU) covers the filter and the follower.
+
+**Not covered, deliberately:** the split engine's `conversation cache: …` lines
+(flash-next, a different mechanism — 13 in its own log, 0 in the switcher's). Add
+`conversation cache` to `STATUS_LINE` if those are wanted too.
+
+**Residual:** the running deploy on `infer-p100` keeps its existing Strata
+checkout; the lines appear after that checkout is patched and the model is
+restarted (the patch script says so).
 
 **Verification:** a switch-to-then-away-from `q4e` leaves `restored from …` on the
 first start and `… saved` on the stop, both visible in the log.
