@@ -123,10 +123,10 @@ index 768f6bcc3..9b4aa30ca 100644
                  self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
 diff --git a/serve/test_engine_status.py b/serve/test_engine_status.py
 new file mode 100644
-index 000000000..6d6530d4c
+index 000000000..db7805d00
 --- /dev/null
 +++ b/serve/test_engine_status.py
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,165 @@
 +"""serve/engine_status.py: the engine's save/restore lines reach a supervisor's log (FU-2).
 +
 +    python -m unittest serve.test_engine_status
@@ -212,7 +212,9 @@ index 000000000..6d6530d4c
 +    the second test a no-op without saying so."""
 +
 +    def setUp(self):
-+        self.dir = tempfile.mkdtemp(prefix="strata-engine-status-")
++        self.tmp = tempfile.TemporaryDirectory(prefix="strata-engine-status-")
++        self.addCleanup(self.tmp.cleanup)          # a test run must not leave the directory behind
++        self.dir = self.tmp.name
 +        self.seq = 0
 +
 +    def path(self, text=""):
