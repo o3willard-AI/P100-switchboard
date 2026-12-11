@@ -7,7 +7,7 @@ them up.
 ## FU-1 — Strata's engine spawn drops the parent environment (env whitelist)
 
 **Where:** upstream `Niko1221/Strata` (the `serve/` engine-spawn path) + our
-`model-switcher` generator workaround.
+`P100-switchboard` generator workaround.
 
 **Symptom (confirmed live):** the switcher sets `Q4E_STATE_DIR` in the process
 environment, and it reaches `serve/server.py` (verified in `/proc/<pid>/environ`),
@@ -38,7 +38,7 @@ generalization plan) so a `setup.sh` regen can never drop it again.
 
 ## FU-2 — The engine's save/restore stderr is not captured in the switcher log
 
-**Where:** `model-switcher` (log capture) or upstream Strata (stderr routing).
+**Where:** `P100-switchboard` (log capture) or upstream Strata (stderr routing).
 
 **Symptom:** the q4e engine's persistence status lines — `restored from …`,
 `ERROR … REFUSED`, `… conversation(s) saved` — never appear in

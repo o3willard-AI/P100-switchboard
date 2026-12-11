@@ -1,6 +1,6 @@
-# Model Switcher — RUN
+# P100 Switchboard — RUN
 
-One-click switching between the three inference models on `infer-p100`.
+Switching between the three inference models on `infer-p100`.
 Deploy on the P100 box itself (it shells out to `systemctl --user` and
 `~/Scream-P100/run.sh`, both local to that machine).
 

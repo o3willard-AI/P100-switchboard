@@ -1,6 +1,6 @@
-# Model Switcher
+# P100 Switchboard
 
-A minimal Python web app to switch between the three local inference models on
+A switchboard for switching between the three local inference models on
 `infer-p100` (192.168.101.16, 2× Tesla P100 = 32GB VRAM) from a browser. One
 model runs at a time; this app stops the current one and starts the target.
 

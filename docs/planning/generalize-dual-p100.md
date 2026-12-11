@@ -1,4 +1,4 @@
-# Generalizing the Model Switcher + q4e Persistence to a Reproducible Product
+# Generalizing the P100 Switchboard + q4e Persistence to a Reproducible Product
 
 Status: draft for discussion. Owner: Stephen + Hephaestus. Scope: version-control
 everything that today lives only on `infer-p100`, and make it installable on any
@@ -12,7 +12,7 @@ depending on hand-carried state on `infer-p100`.
 
 ## 1. Current state — what lives where
 
-**In version control** (`o3willard-AI/model-switcher`, main @ `c125de6`):
+**In version control** (`o3willard-AI/P100-switchboard`, main @ `c125de6`):
 
 - `app.py` — the switcher (Flask, `:9000`); model registry hardcoded in `MODELS`.
 - `patches/q4e-kv-persistence.patch` — the engine patch vs `Megla123/Scream-P100@bdb2f60`.
@@ -44,15 +44,15 @@ depending on hand-carried state on `infer-p100`.
 
 ## 2. Target state
 
-- One repo (`model-switcher`) is the single source of truth: switcher, engine
+- One repo (`P100-switchboard`) is the single source of truth: switcher, engine
   patch, install tooling, profile template, and a pinned manifest of third-party
   dependencies.
 - `install.sh` on a fresh box runs the full path: prereq checks → clone pinned
   deps → apply patch → build engine → install Strata → download+verify weights →
   generate profiles → install switcher + service → self-test.
 - The model registry is **config** (`models.yaml`), not code.
-- **CLI-first:** the primary interface is a command line (`model-switcher switch
-  <id>`, `model-switcher status`, `model-switcher list`). The web page is a
+- **CLI-first:** the primary interface is a command line (`switchboard switch
+  <id>`, `switchboard status`, `switchboard list`). The web page is a
   secondary convenience, not the lowest common denominator — every consumer can
   run a CLI; not every consumer runs a browser.
 
@@ -60,7 +60,7 @@ depending on hand-carried state on `infer-p100`.
 
 **Recommendation: one repo.** The engine change is a diff (`q4e-kv-persistence.patch`)
 against upstream; there is no need to fork and maintain a full engine repo. Keep
-the patch in `model-switcher` and pin upstream by SHA.
+the patch in `P100-switchboard` and pin upstream by SHA.
 
 Third-party deps pinned in an `install-manifest.yaml`:
 
@@ -132,7 +132,7 @@ commands each wraps:
 7. **Switcher** — `pip install -r requirements.txt`, write `models.yaml` from a
    template with the local paths, install the CLI + service
    (`bash scripts/install-service.sh`).
-8. **Self-test** — `model-switcher switch` each model and hit its `/health`; for
+8. **Self-test** — `switchboard switch` each model and hit its `/health`; for
    the persistent engine, do one chat + stop + confirm a `q4e-state-2` save lands
    (the exact round-trip run live on `infer-p100`).
 
