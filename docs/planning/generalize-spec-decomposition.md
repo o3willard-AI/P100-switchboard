@@ -23,7 +23,7 @@ models:
     stop:  ["systemctl", "--user", "stop", "llama-server"]
     port: 1234
     health_path: "/health"
-    load_timeout_s: 90
+    load_timeout_s: 180
   q4e:
     name: "Qwen4-35B-A3B (q4e)"
     kind: process-group

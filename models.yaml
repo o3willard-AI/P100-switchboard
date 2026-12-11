@@ -38,7 +38,7 @@ models:
     stop:  ["systemctl", "--user", "stop", "llama-server"]
     port: 1234
     health_path: "/health"
-    load_timeout_s: 90
+    load_timeout_s: 180
     ctx: "128k"
     model: "Qwen3.8-27B"
   q4e:
