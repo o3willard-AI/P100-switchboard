@@ -1,10 +1,10 @@
 [Unit]
-Description=Model switcher — web UI for Qwen 27B / Inkling 2 / Flash-Next (infer-p100)
+Description=Switchboard - model switcher web UI (qwen27b / q4e / flashnext)
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/model-switcher
+WorkingDirectory=%h/switchboard
 ExecStart=/usr/bin/python3 app.py
 Restart=on-failure
 RestartSec=5

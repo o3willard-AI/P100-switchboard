@@ -4,6 +4,27 @@ Switching between the three inference models on `infer-p100`.
 Deploy on the P100 box itself (it shells out to `systemctl --user` and
 `~/Scream-P100/run.sh`, both local to that machine).
 
+## Install on a fresh box
+
+`install.sh` takes a clean dual-P100 box from version control to a working
+switchboard. Idempotent (every step checks its own result first), and every pin
+comes from `install-manifest.yaml`:
+
+```bash
+bash install.sh                 # sections 1-7 (prereq -> switcher)
+bash install.sh --self-test     # + the model self-test (loads every model)
+bash install.sh --only prereq   # one section; --dry-run to see the plan
+```
+
+Sections: `prereq` (2x P100 >=16 GB, >=58 GB RAM, Ubuntu 24.04, CUDA 12.x,
+driver 580, g++-13), `deps` (the pinned checkouts), `models` (upstream
+`setup.sh` for q4e + flash-next), `dense` (llama-server from the pinned fork +
+the 27B GGUF + its unit), `engine` (the q4e KV-persistence patch + rebuild),
+`profile` (`gen-profile.py`), `switcher` (requirements, `models.yaml`, the CLI,
+the unit), `selftest`. A missing prerequisite or a download that does not hash to
+the manifest stops the run and says why; `--prefix DIR` puts the checkouts,
+models and switcher elsewhere than `$HOME`.
+
 ## Start
 
 ```bash
