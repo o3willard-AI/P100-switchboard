@@ -113,6 +113,30 @@ parked and checkpoint restores, another model refused) and `pics_e2e.py WORK`
 (a picture conversation through Strata's server, saved and restored);
 `make_model_b.py` makes a one-weight-changed model.
 
+## Strata patch: the engine's save/restore lines in the switcher's log
+
+The q4e engine writes what it does with conversations (`restored from …`,
+`… conversation(s) saved`, `ERROR … REFUSED`, an old-format set) to its **stderr**,
+and `serve/server.py` sends that stderr to the log file the config names — not to
+the server's stdout, which is the stream the switcher tee's into
+`~/.switchboard/q4e.log`. So the one log an operator reads said nothing about
+restores or saves at all. `patches/strata-engine-stderr.patch` adds
+`serve/engine_status.py`, which follows that log file and re-states those lines on
+the server's stdout behind the `[strata] ` marker (the same shape as
+`narrate_start` and the opt-in `echo_requests`). Apply it once per deployment, on
+a checkout at `c62d5e3`; Strata is Python, so there is nothing to rebuild:
+
+```bash
+bash scripts/patch-strata-stderr.sh /data/qwen4-35b-q4e/strata-v0.2.9
+```
+
+The engine's stdin/stdout token protocol is not touched: this reads a file and
+writes to the server's own stdout. Only the persistence lines are re-stated — the
+engine's stderr also carries one summary per request (679 of the 1159 lines of a
+measured log) and the start narrative, which are already on stdout. The split
+engine's `conversation cache: …` lines (flash-next) are a different mechanism and
+are not matched.
+
 ## Persistent service (systemd user unit)
 
 The switcher runs as a persistent user unit (not a transient

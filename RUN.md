@@ -18,7 +18,8 @@ bash install.sh --only prereq   # one section; --dry-run to see the plan
 
 Sections: `prereq` (2x P100 >=16 GB, >=58 GB RAM, Ubuntu 24.04, CUDA 12.x,
 driver 580, g++-13), `deps` (the pinned checkouts), `models` (upstream
-`setup.sh` for q4e + flash-next), `dense` (llama-server from the pinned fork +
+`setup.sh` for q4e + flash-next, then `patches/strata-engine-stderr.patch` on
+the Strata checkout it installed), `dense` (llama-server from the pinned fork +
 the 27B GGUF + its unit), `engine` (the q4e KV-persistence patch + rebuild),
 `profile` (`gen-profile.py`), `switcher` (requirements, `models.yaml`, the CLI,
 the unit), `selftest`. A missing prerequisite or a download that does not hash to
