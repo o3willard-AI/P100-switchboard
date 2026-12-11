@@ -28,6 +28,7 @@ is always the first field.
 """
 
 import argparse
+import pathlib
 import re
 import sys
 
@@ -121,8 +122,9 @@ BUSY_HINTS = {
 }
 
 
-def busy_hint(error, models):
+def busy_hint(error, models, state_dir=None):
     """A next step for the failure a fresh process cannot fix by itself, or None."""
+
     match = re.match(r"could not free port (\d+)", str(error))
     if not match:
         return None
@@ -134,8 +136,11 @@ def busy_hint(error, models):
     template = BUSY_HINTS.get(spec.get("kind"))
     if not template:
         return None
+    # The log path is the manager's runtime root, not a hardcoded default: a
+    # config that moves state_root moves the log with it.
+    root = pathlib.Path(state_dir) if state_dir else pathlib.Path("~/.switchboard")
     return template.format(
-        model=model_id, port=port, log=f"~/.switchboard/{model_id}.log",
+        model=model_id, port=port, log=f"{root}/{model_id}.log",
         stop_cmd=" ".join(spec.get("stop") or ["its unit"]),
     )
 
@@ -223,7 +228,8 @@ def main(argv=None, manager=None):
         code = exit_code_for(result)
         print(str(result.get("error") or "switch failed"), file=sys.stderr)
         if code == EXIT_BUSY:
-            hint = busy_hint(result.get("error"), manager.models)
+            hint = busy_hint(result.get("error"), manager.models,
+                             getattr(manager, "state_dir", None))
             if hint:
                 print(hint, file=sys.stderr)
         return code

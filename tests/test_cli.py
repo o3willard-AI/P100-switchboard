@@ -206,7 +206,7 @@ class TestSwitch(CliTestCase):
             code, _, err = self.run_cli(["switch", "sysone"], manager)
         self.assertEqual(code, cli.EXIT_BUSY)
         self.assertIn("a process-group model can only be stopped by the process that started it", err)
-        self.assertIn("~/.switchboard/progone.log", err)
+        self.assertIn(f"{self.root}/progone.log", err)  # the manager's real runtime root
 
     def test_port_blocked_on_a_systemd_model_points_at_its_unit(self):
         # Registry order decides who is tried first: here the systemd model is
