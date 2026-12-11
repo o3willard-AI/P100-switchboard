@@ -24,16 +24,29 @@ LAN-trusted, no auth — never expose port 9000 beyond the LAN.
 | GET | `/api/status` | JSON: `{current, health, models: {<id>: {name, port, status}}}` |
 | POST | `/api/switch/<id>` | Stop current, start `<id>`, block until healthy or timeout; returns resulting status |
 
-Model ids: `qwen27b` (systemd `llama-server`, :1234), `inkling2`
+Model ids: `qwen27b` (systemd `llama-server`, :1234), `q4e`
 (process group, :8080), `flashnext` (process group, :8081).
 Each model has a DISTINCT port on purpose: an agent harness pointed
 at the wrong (not-currently-running) model gets connection-refused
 instead of talking to a different model. Load times: ~60s (qwen27b),
-~30s (inkling2), ~5 min (flashnext); the UI shows elapsed time during
+~5 min (q4e and flashnext); the UI shows elapsed time during
 a switch.
 
+## Model registry
+
+Which models exist is data, not code: `models.yaml` at the repo root.
+It declares the shared `paths` (`{data_root}`, `{scream_p100}`) and one
+entry per model — `name`, `kind` (`systemd` | `process-group`),
+`start`/`stop` argv, `port`, `health_path`, `load_timeout_s`, and
+optionally `state_dir` + `stop_grace_s` for an engine that persists
+its conversations. Run with `SWITCHBOARD_CONFIG=/path/to/other.yaml`
+to use a different registry. A registry that cannot be used (missing
+file, bad YAML, unknown key, duplicate port, `state_dir` on a
+`systemd` model, …) stops the app with the reason instead of
+starting half-configured.
+
 Per-model server logs are tee'd to
-`~/.model-switcher/<model>.log` (stdout+stderr) so a failed `run.sh`
+`~/.switchboard/<model>.log` (stdout+stderr) so a failed `run.sh`
 has a visible reason.
 
 Restart note: process-group tracking is in-memory only — after the
@@ -45,7 +58,7 @@ stopping it) and retry.
 
 ## State
 
-`~/.model-switcher/state.json` — current model, last switch time, switch
+`~/.switchboard/state.json` — current model, last switch time, switch
 history (appended on each successful switch).
 
 ## Tests

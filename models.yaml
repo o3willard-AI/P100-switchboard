@@ -1,0 +1,65 @@
+# P100 Switchboard model registry.
+#
+# Everything the switcher needs to know about a model lives here: a fresh box
+# describes its own models in this file and never edits app.py. Paths are
+# declared once under `paths` and referenced as {name} anywhere below.
+#
+# Per-model keys (unknown keys are an error, so a typo cannot silently degrade
+# a model's behaviour):
+#   name            display name (UI cards)
+#   kind            systemd | process-group
+#   start           argv to start it ({paths.*} placeholders allowed)
+#   stop            argv to stop it; required for systemd, null for process-group
+#                   (those are stopped by signalling their own process group)
+#   port            its listening port; must be distinct from every other model
+#   health_path     readiness path polled until the model answers
+#   load_timeout_s  how long /health may take before the switch is reported as
+#                   failed
+#   ctx, model      display metadata for the UI/API (context window, API model
+#                   name); optional, default to "" and the model id
+#   cwd             process-group only: working directory, so a relative
+#                   `run.sh` resolves; defaults to {scream_p100}
+#   state_dir       process-group only: exported to the child as Q4E_STATE_DIR,
+#                   so an engine that can persist its conversations saves into
+#                   this directory when it is stopped and restores on start
+#   stop_grace_s    process-group only: seconds between SIGTERM and SIGKILL
+#                   (default 5) — raise it for an engine that has to write a
+#                   large state directory before it exits
+
+paths:
+  scream_p100: "~/Scream-P100"
+  data_root: "/data"
+
+models:
+  qwen27b:
+    name: "Qwen3.8-27B (Q5_K_M)"
+    kind: systemd
+    start: ["systemctl", "--user", "start", "llama-server"]
+    stop:  ["systemctl", "--user", "stop", "llama-server"]
+    port: 1234
+    health_path: "/health"
+    load_timeout_s: 90
+    ctx: "128k"
+    model: "Qwen3.8-27B"
+  q4e:
+    name: "Qwen4-35B-A3B (q4e)"
+    kind: process-group
+    start: ["bash", "run.sh", "{data_root}/qwen4-35b-q4e", "--port", "8080", "--host", "0.0.0.0"]
+    stop: null
+    port: 8080
+    health_path: "/health"
+    load_timeout_s: 360
+    ctx: "768k"
+    model: "qwen4-35b-a3b-ud-q4_k_xl"
+    state_dir: "~/.switchboard/state/q4e"
+    stop_grace_s: 30
+  flashnext:
+    name: "Flash-Next 125B (UD-Q4_K_XL)"
+    kind: process-group
+    start: ["bash", "run.sh", "{data_root}/flash-next", "--port", "8081", "--host", "0.0.0.0"]
+    stop: null
+    port: 8081
+    health_path: "/health"
+    load_timeout_s: 360
+    ctx: "512k"
+    model: "qwen3.8-flash-next-ud-q4_k_xl"

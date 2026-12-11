@@ -1,21 +1,32 @@
-"""Model Switcher — one-click inference model switching for infer-p100.
+"""P100 Switchboard — model switching for infer-p100.
 
-Single self-contained Flask app (Python 3 + Flask only). Manages the three
+Single self-contained Flask app (Python 3 + Flask + PyYAML). Manages the
 inference models on the box: only one runs at a time; switch() stops the
-current one, waits for its port to free, starts the target, and polls
-/health until ready or the model's timeout.
+current one, waits for its port to free and the GPUs to go idle, starts the
+target, and polls /health until ready or that model's timeout.
+
+Which models exist, how they start, their ports, their timeouts and whether
+they persist conversations are NOT defined here: they come from models.yaml at
+the app root (point SWITCHBOARD_CONFIG at another file to use that instead), so
+a fresh box describes its own models without touching code.
 
 Process handling (spec-critical subtlety):
-  * q4e / flashnext are launched with setsid (new session / own process
-    process group) so they survive the app restarting; stop = killpg of the tracked
-    process group (SIGTERM, then SIGKILL after a grace). NEVER string
-    matching (no pattern-search process killing anywhere).
-  * qwen27b is a systemd user service (systemctl --user start/stop), not a
-    child process.
+  * process-group models are launched with setsid (new session / own process
+    group) so they survive the app restarting; stop = killpg of the tracked
+    process group (SIGTERM, then SIGKILL after the model's stop_grace_s).
+    NEVER string matching (no pattern-search process killing anywhere).
+  * systemd models run their configured start/stop argv (a user unit) and are
+    never spawned as a child process.
+  * a process-group model's cwd defaults to paths.scream_p100, where its
+    relative run.sh lives; an explicit `cwd` in the config wins.
+
+Runtime state lives under ~/.switchboard/ (state.json, <id>.log, and each
+model's state_dir) — see STATE_DIR, or `paths.state_root` in the config.
 """
 
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -24,58 +35,174 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import yaml
 from flask import Flask, jsonify
 
-STATE_DIR = Path.home() / ".model-switcher"
-STATE_FILE = STATE_DIR / "state.json"
 
-# Model registry (copied from README / task spec, verbatim commands).
-MODELS = {
-    "qwen27b": {
-        "name": "Qwen3.8-27B",
-        "kind": "systemd",  # systemctl --user start/stop llama-server
-        "start": ["systemctl", "--user", "start", "llama-server"],
-        "stop": ["systemctl", "--user", "stop", "llama-server"],
-        "port": 1234,
-        "health_path": "/health",
-        "load_timeout_s": 180,
-        "ctx": "128k",
-        "model": "Qwen3.8-27B",
-    },
-    "q4e": {
-        "name": "Qwen4-35B-A3B (q4e)",
-        "kind": "process-group",
-        "start": ["bash", "run.sh", "/data/qwen4-35b-q4e", "--port", "8080", "--host", "0.0.0.0"],
-        "cwd": str(Path.home() / "Scream-P100"),
-        "port": 8080,
-        "health_path": "/health",
-        "load_timeout_s": 360,
-        "ctx": "768k",
-        "model": "qwen4-35b-a3b-ud-q4_k_xl",
-        # Conversation persistence (msw-09). The q4e engine saves its
-        # per-conversation state (tokens, K/V, recurrent states) into
-        # Q4E_STATE_DIR when it takes SIGTERM, and restores it when it starts
-        # again — so switching away and back prefills only the tokens added in
-        # between, instead of the whole context. Only this engine saves;
-        # qwen27b and flashnext have no state_dir and are unchanged.
-        "state_dir": str(Path.home() / ".model-switcher" / "state" / "q4e"),
-        # 5s is not enough for a 768k-context conversation to reach the disk:
-        # the engine needs the whole grace to write before stop() escalates to
-        # SIGKILL (which would lose the save it was in the middle of).
-        "stop_grace_s": 30,
-    },
-    "flashnext": {
-        "name": "Flash-Next (UD-Q4_K_XL)",
-        "kind": "process-group",
-        "start": ["bash", "run.sh", "/data/flash-next", "--port", "8081", "--host", "0.0.0.0"],
-        "cwd": str(Path.home() / "Scream-P100"),
-        "port": 8081,
-        "health_path": "/health",
-        "load_timeout_s": 360,
-        "ctx": "512k",
-        "model": "qwen3.8-flash-next-ud-q4_k_xl",
-    },
-}
+class ConfigError(Exception):
+    """The model registry cannot be used. The message says why, and where."""
+
+
+KINDS = ("systemd", "process-group")
+REQUIRED_MODEL_KEYS = ("name", "kind", "start", "port", "load_timeout_s")
+KNOWN_MODEL_KEYS = REQUIRED_MODEL_KEYS + (
+    "stop", "health_path", "ctx", "model", "cwd", "state_dir", "stop_grace_s",
+)
+DEFAULT_HEALTH_PATH = "/health"
+DEFAULT_STOP_GRACE_S = 5
+DEFAULT_STATE_ROOT = "~/.switchboard"
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def resolve_value(value, paths):
+    """Substitute {data_root} / {paths.*} through the one resolver.
+
+    An unknown placeholder raises instead of staying literal: a typo must fail
+    here, not reach subprocess as `{data_rooot}/model`.
+    """
+    def replace(match):
+        key = match.group(1)
+        if key not in paths:
+            raise ConfigError(
+                f"unknown path placeholder {{{key}}} — declared paths: "
+                f"{', '.join(sorted(paths)) or '(none)'}"
+            )
+        return str(paths[key])
+    return _PLACEHOLDER.sub(replace, value)
+
+
+def resolve_argv(argv, paths):
+    """Resolve every element of a configured argv."""
+    return [resolve_value(str(arg), paths) for arg in argv]
+
+
+def _number(where, key, value, minimum=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{where}: '{key}' must be a number, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{where}: '{key}' must be >= {minimum}, got {value!r}")
+    return value
+
+
+def load_config(path):
+    """Read and validate the registry. Returns {"paths": ..., "models": ...}.
+
+    Every failure is a ConfigError naming the file and the offending key: a
+    registry that cannot be trusted must not half-load. Values are resolved and
+    normalized here, so nothing downstream re-reads YAML or re-guesses a path.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise ConfigError(
+            f"model registry not found at {path} — models.yaml belongs at the app "
+            f"root; set SWITCHBOARD_CONFIG to point at another file"
+        )
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{path} is not valid YAML: {exc}") from None
+    if raw is None:
+        raise ConfigError(f"{path} is empty — it must define at least one model")
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: the top level must be a mapping, got {type(raw).__name__}")
+
+    raw_paths = raw.get("paths") or {}
+    if not isinstance(raw_paths, dict):
+        raise ConfigError(f"{path}: 'paths' must be a mapping, got {type(raw_paths).__name__}")
+    paths = {}
+    for key, value in raw_paths.items():
+        if not isinstance(value, str):
+            raise ConfigError(f"{path}: path '{key}' must be a string, got {value!r}")
+        paths[str(key)] = str(Path(value).expanduser())
+
+    raw_models = raw.get("models")
+    if not isinstance(raw_models, dict) or not raw_models:
+        raise ConfigError(f"{path}: 'models' must be a non-empty mapping of id -> spec")
+
+    models, ports = {}, {}
+    for model_id, spec in raw_models.items():
+        where = f"{path}: model '{model_id}'"
+        if not isinstance(spec, dict):
+            raise ConfigError(f"{where}: expected a mapping of keys, got {type(spec).__name__}")
+        for key in REQUIRED_MODEL_KEYS:
+            if key not in spec:
+                raise ConfigError(f"{where}: missing required key '{key}'")
+        unknown = sorted(set(spec) - set(KNOWN_MODEL_KEYS))
+        if unknown:
+            # A typo'd key would otherwise be ignored and its intent silently
+            # lost (a misspelled stop_grace_s quietly falls back to 5s).
+            raise ConfigError(
+                f"{where}: unknown key(s) {', '.join(unknown)} — allowed keys: "
+                f"{', '.join(KNOWN_MODEL_KEYS)}"
+            )
+        kind = spec["kind"]
+        if kind not in KINDS:
+            raise ConfigError(f"{where}: 'kind' must be one of {KINDS}, got {kind!r}")
+        if not isinstance(spec["start"], list) or not spec["start"]:
+            raise ConfigError(f"{where}: 'start' must be a non-empty argv list, got {spec['start']!r}")
+        port = spec["port"]
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            raise ConfigError(f"{where}: 'port' must be an integer 1-65535, got {port!r}")
+        if port in ports:
+            raise ConfigError(
+                f"{where}: port {port} is already used by '{ports[port]}' — models keep "
+                f"distinct ports so a harness pointed at the wrong model is refused "
+                f"rather than answered by another one"
+            )
+        ports[port] = model_id
+
+        entry = {
+            "name": str(spec["name"]),
+            "kind": kind,
+            "start": resolve_argv(spec["start"], paths),
+            "port": port,
+            "health_path": resolve_value(str(spec.get("health_path", DEFAULT_HEALTH_PATH)), paths),
+            "load_timeout_s": _number(where, "load_timeout_s", spec["load_timeout_s"], minimum=1),
+            "ctx": str(spec.get("ctx", "")),
+            "model": str(spec.get("model", model_id)),
+        }
+        if kind == "systemd":
+            stop = spec.get("stop")
+            if not isinstance(stop, list) or not stop:
+                raise ConfigError(f"{where}: kind 'systemd' needs a 'stop' argv list")
+            if "state_dir" in spec:
+                raise ConfigError(
+                    f"{where}: 'state_dir' only means something for kind "
+                    f"'process-group' (a systemd unit has no child environment to set)"
+                )
+            entry["stop"] = resolve_argv(stop, paths)
+        else:
+            # run.sh is relative: without a working directory the child cannot
+            # find it, so default to the engine checkout the config declares.
+            entry["cwd"] = resolve_value(str(spec.get("cwd", "{scream_p100}")), paths)
+            if spec.get("state_dir"):
+                entry["state_dir"] = str(
+                    Path(resolve_value(str(spec["state_dir"]), paths)).expanduser()
+                )
+            if "stop_grace_s" in spec:
+                entry["stop_grace_s"] = _number(where, "stop_grace_s", spec["stop_grace_s"], minimum=0)
+        models[model_id] = entry
+    return {"paths": paths, "models": models}
+
+
+CONFIG_PATH = Path(
+    os.environ.get("SWITCHBOARD_CONFIG") or Path(__file__).resolve().parent / "models.yaml"
+)
+
+
+def load_registry(path=None):
+    """Load the registry, or exit saying why — never a bare traceback."""
+    try:
+        return load_config(path or CONFIG_PATH)
+    except ConfigError as exc:
+        raise SystemExit(f"switchboard: {exc}") from None
+
+
+CONFIG = load_registry()
+PATHS = CONFIG["paths"]
+MODELS = CONFIG["models"]
+STATE_DIR = Path(PATHS.get("state_root", DEFAULT_STATE_ROOT)).expanduser()
+STATE_FILE = STATE_DIR / "state.json"
 
 
 class StateStore:
@@ -103,8 +230,12 @@ class ModelManager:
 
     def __init__(self, store=None, health_check_fn=None,
                  wait_port_free_fn=None, poll_interval=2,
-                 wait_vram_idle_fn=None):
-        self.store = store or StateStore()
+                 wait_vram_idle_fn=None, models=None, state_dir=None):
+        # The registry is injected (a test can hand over a temp config's models)
+        # and defaults to the one loaded from models.yaml at import.
+        self.models = MODELS if models is None else models
+        self.state_dir = Path(state_dir) if state_dir else STATE_DIR
+        self.store = store or StateStore(self.state_dir / "state.json")
         self.health_check_fn = health_check_fn or self._http_health
         self.wait_port_free_fn = wait_port_free_fn or self._wait_for_port_free
         self.poll_interval = poll_interval
@@ -188,15 +319,15 @@ class ModelManager:
             time.sleep(self.poll_interval)
 
     def _log_path(self, model_id):
-        """Per-model server log: ~/.model-switcher/<model>.log."""
-        p = STATE_DIR / f"{model_id}.log"
+        """Per-model server log: <state dir>/<model>.log (~/.switchboard)."""
+        p = self.state_dir / f"{model_id}.log"
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 
     # -- stop / start --
     def stop(self, model_id):
         """Stop a running model. Returns True if stopped (or not running)."""
-        spec = MODELS[model_id]
+        spec = self.models[model_id]
         if spec["kind"] == "systemd":
             result = subprocess.run(spec["stop"], capture_output=True, text=True)
             return result.returncode == 0
@@ -223,7 +354,7 @@ class ModelManager:
 
     def start(self, model_id):
         """Start a model. For process-group models: setsid + script."""
-        spec = MODELS[model_id]
+        spec = self.models[model_id]
         if spec["kind"] == "systemd":
             result = subprocess.run(spec["start"], capture_output=True, text=True)
             return result.returncode == 0
@@ -247,7 +378,7 @@ class ModelManager:
 
     def switch(self, target):
         """Stop current -> wait port free -> start target -> poll health."""
-        if target not in MODELS:
+        if target not in self.models:
             return {"error": f"unknown model: {target}", "success": False}
         state = self.store.load()
         current = state.get("current")
@@ -264,7 +395,7 @@ class ModelManager:
             # running without being tracked (qwen27b auto-starts via systemd on
             # reboot, or one was started by hand), and a leftover would hold VRAM and
             # make the target OOM.
-            for mid, spec in MODELS.items():
+            for mid, spec in self.models.items():
                 if mid == target:
                     continue
                 _ = self.stop(mid)
@@ -286,7 +417,7 @@ class ModelManager:
                         "error": "VRAM did not free in time — a previous model is still tearing down"}
 
             ok = self.start(target)
-            spec = MODELS[target]
+            spec = self.models[target]
             if not ok or not self._wait_healthy(spec, spec["load_timeout_s"]):
                 # Consistent rule (same as above): report without
                 # mutating `current` — the caller can retry or inspect.
@@ -310,7 +441,7 @@ class ModelManager:
         with self._lock:
             switching = self._switching
         models = {}
-        for mid, spec in MODELS.items():
+        for mid, spec in self.models.items():
             if switching and switching["from"] == mid:
                 st = "Switching Out"
             elif switching and switching["to"] == mid:

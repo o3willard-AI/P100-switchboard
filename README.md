@@ -24,12 +24,13 @@ switching between them a one-click operation instead of a manual
 | ID | Model | Start | Stop | Port | Health | Load time |
 |---|---|---|---|---|---|---|
 | `qwen27b` | Qwen3.8-27B (Kmic fork, `--reasoning off`) | `systemctl --user start llama-server` | `systemctl --user stop llama-server` | 1234 | `/health` | ~60s |
-| `inkling2` | Inkling 2 Mini @ 256k | `bash engine-inkling2/run.sh /data/inkling2 256k` | kill its process group | 8080 | `/health` | ~30s |
+| `q4e` | Qwen4-35B-A3B (q4e) @ 768k | `bash run.sh /data/qwen4-35b-q4e --port 8080 --host 0.0.0.0` | kill its process group | 8080 | `/health` | ~5 min |
 | `flashnext` | Flash-Next (UD-Q4_K_XL, 32G Coder) | `bash run.sh /data/flash-next --port 8081` | kill its process group | 8081 | `/health` | ~5 min |
 
 Both `run.sh` scripts live in `~/Scream-P100` and must be launched from that
-directory. **Every model serves on a DISTINCT port** — `qwen27b`:1234,
-`inkling2`:8080, `flashnext`:8081. This is deliberate: each agent harness points
+directory (the registry declares it as `paths.scream_p100`, which is also the
+default working directory for a process-group model). **Every model serves on a
+DISTINCT port** — `qwen27b`:1234, `q4e`:8080, `flashnext`:8081. This is deliberate: each agent harness points
 at one fixed port, so if the wrong model is loaded (or you forgot to switch), the
 harness gets a *connection-refused* error instead of silently talking to the
 wrong model. `qwen27b` is a systemd user service; the other two are foreground
@@ -133,7 +134,7 @@ any model.
 
 After a cold boot: Qwen comes up automatically (`llama-server.service`
 is enabled and lingered), and the switcher UI (:9000) comes up
-automatically. Inkling and Flash-Next stay **stopped** until someone
+automatically. q4e and Flash-Next stay **stopped** until someone
 clicks a switch in the UI (loading a Strata model is a deliberate,
 VRAM-heavy action).
 
@@ -148,7 +149,8 @@ Qwen auto-start vs. restore-ordering question is decided.
 ## Architecture
 
 - **Stack:** Python 3 + Flask + a single self-contained HTML page (no build step,
-  no JS framework, no Docker). Only new dependency is Flask.
+  no JS framework, no Docker). Dependencies: Flask, plus PyYAML — the model
+  registry is data now, not code (see below).
 - **App port:** `0.0.0.0:9000` — LAN-trusted, no auth (matches the inference-box
   convention; never expose it beyond the LAN).
 - **ModelManager** (core): `switch(target)` = stop current → wait for its port to
@@ -159,14 +161,26 @@ Qwen auto-start vs. restore-ordering question is decided.
   alone would OOM on the still-tearing-down CUDA context. VRAM idle = every
   GPU's `memory.used` (via `nvidia-smi`) below 512 MiB (configurable). If
   `nvidia-smi` is missing or errors, the wait is skipped (fail-open).
-- **Process handling (the important subtlety):** Inkling and Flash-Next are
+- **Model registry:** `models.yaml` at the app root — model ids, names, argv,
+  ports, health path, load timeout, and (for an engine that can persist its
+  conversations) `state_dir` + `stop_grace_s`. Paths are declared once under
+  `paths` and referenced as `{data_root}`/`{scream_p100}`; one resolver
+  substitutes them, so no model path is hardcoded in `app.py`. The file is
+  validated at startup: a missing file, a typo'd key, a bad `kind`, a port
+  that collides with another model, or a `state_dir` on a `systemd` model all
+  stop the app with the reason instead of half-loading. Point
+  `SWITCHBOARD_CONFIG` at another file to run a different box's registry.
+- **Process handling (the important subtlety):** q4e and Flash-Next are
   launched with `setsid` (new session / own process group) so they survive the
   app restarting; on stop, signal the whole process group (`killpg`), SIGTERM
-  first then SIGKILL after a short grace. Do NOT rely on `pkill -f` string
+  first then SIGKILL after that model's `stop_grace_s` (default 5s; q4e asks
+  for 30s because it writes its conversation state before exiting). Do NOT rely on `pkill -f` string
   matching — kill the tracked process group. Qwen uses `systemctl --user`
   start/stop (it is managed by systemd, not a child process).
-- **State store:** a JSON file (e.g. `~/.model-switcher/state.json`) recording
-  the current model, last switch time, and switch history.
+- **State store:** a JSON file (`~/.switchboard/state.json`) recording the
+  current model, last switch time, and switch history. Per-model server logs
+  (`~/.switchboard/<id>.log`) and each model's `state_dir` live under the same
+  runtime directory (`paths.state_root`, default `~/.switchboard`).
 
 ## API
 
@@ -184,9 +198,9 @@ elapsed time, not a spinner that looks stuck).
 
 ## Decomposition (implementation order)
 
-1. **Model registry** — a data structure holding each model's id, name, start
-   command, stop mechanism (`systemctl` vs `process-group`), port, health path,
-   and load timeout.
+1. **Model registry** — `models.yaml`: each model's id, name, start command,
+   stop mechanism (`systemctl` vs `process-group`), port, health path, load
+   timeout, and optional persistence (`state_dir`, `stop_grace_s`).
 2. **Process manager** — launch via `setsid`, stop via `killpg`, and a
    health-poll loop with per-model timeout.
 3. **State store** — read/write the JSON state file.
