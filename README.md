@@ -243,6 +243,16 @@ Qwen auto-start vs. restore-ordering question is decided.
   current model, last switch time, and switch history. Per-model server logs
   (`~/.switchboard/<id>.log`) and each model's `state_dir` live under the same
   runtime directory (`paths.state_root`, default `~/.switchboard`).
+- **Launch records:** `~/.switchboard/procs.json` maps a model id to the pid of
+  the process group `switchboard switch` started for it (the pid IS the pgid:
+  `start_new_session=True`). The CLI is a fresh process per command, so this file
+  — not a manager's memory — is how one invocation stops the group another one
+  started. Written atomically; the record is dropped when the group is gone, and a
+  pid whose process has exited counts as already stopped. A launch from before
+  tracking existed has no record and still needs one hand-stop (the CLI's hint
+  says so). Known limit: between the launcher exiting and a later read the pid can
+  be reused, so a stop could in principle signal a stranger's group — closing that
+  needs pidfd/cgroup tracking, deliberately out of scope here.
 
 ## CLI (`switchboard`)
 
