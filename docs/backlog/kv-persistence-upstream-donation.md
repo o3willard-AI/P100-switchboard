@@ -1,6 +1,8 @@
 # Backlog — carve out generic KV persistence for upstream donation
 
-**Status:** deferred until the local implementation is proven.
+**Status:** deferred — see `docs/backlog/upstream-donations.md` (the consolidated
+list). The local implementation is proven end-to-end; the hold is now the
+pressure-testing gate.
 
 **Goal.** Once our KV-cache save/restore (for model switching) is working and
 bulletproof on `infer-p100`, carve out the *generic* engine-side persistence
