@@ -203,6 +203,7 @@ PATHS = CONFIG["paths"]
 MODELS = CONFIG["models"]
 STATE_DIR = Path(PATHS.get("state_root", DEFAULT_STATE_ROOT)).expanduser()
 STATE_FILE = STATE_DIR / "state.json"
+PROCS_FILE = STATE_DIR / "procs.json"
 
 
 class StateStore:
@@ -225,17 +226,107 @@ class StateStore:
         os.replace(tmp, self.path)
 
 
+def pgid_live_members(pgid):
+    """Pids in process group `pgid` that are still runnable.
+
+    Existence via signal 0 is not enough to call a stopped model stopped: a
+    child that has exited but whose parent has not reaped it (the launcher, or
+    init) is a zombie, stays counted as a group member, and holds nothing. Only
+    non-zombie members matter. Returns None when /proc is not readable, so the
+    caller falls back to the signal-0 check alone.
+    """
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    live = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
+                rest = fh.read().rsplit(b")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        # after the comm field in parens: state, ppid, pgrp
+        if len(rest) < 3 or rest[0] == b"Z":
+            continue
+        try:
+            if int(rest[2]) == pgid:
+                live.append(int(entry))
+        except ValueError:
+            continue
+    return live
+
+
+class ProcStore:
+    """Persisted launch record: {model_id: pid} for process-group models.
+
+    In memory was enough while the web service was the only caller — it launched
+    a model and stopped it from the same process. The CLI is a fresh process per
+    command, so the child an earlier `switchboard switch` started is only
+    reachable through this file. The pid it records IS the child's pgid
+    (start_new_session=True makes it its own group leader).
+
+    Atomic writes (temp + rename), like state.json's, so a concurrent reader can
+    never parse half a record; an unreadable one reads as "nothing tracked".
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else PROCS_FILE
+
+    def load(self):
+        if not self.path.exists():
+            return {}
+        try:
+            procs = json.loads(self.path.read_text())
+        except (ValueError, OSError):
+            return {}
+        return procs if isinstance(procs, dict) else {}
+
+    def save(self, procs):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(procs, indent=2))
+        os.replace(tmp, self.path)
+
+    def record(self, model_id, pid):
+        procs = self.load()
+        procs[model_id] = int(pid)
+        self.save(procs)
+
+    def get(self, model_id):
+        """The pid recorded for a model, or None."""
+        return self.load().get(model_id)
+
+    def forget(self, model_id, pid=None):
+        """Drop a model's record. With `pid`, only if it is still that pid — so a
+        stop of an older launch never erases a newer one another process made."""
+        procs = self.load()
+        if model_id not in procs:
+            return
+        if pid is not None and procs.get(model_id) != int(pid):
+            return
+        procs.pop(model_id)
+        self.save(procs)
+
+
 class ModelManager:
     """Stop-current -> wait-for-port-free -> start-target -> poll-health."""
 
     def __init__(self, store=None, health_check_fn=None,
                  wait_port_free_fn=None, poll_interval=2,
-                 wait_vram_idle_fn=None, models=None, state_dir=None):
+                 wait_vram_idle_fn=None, models=None, state_dir=None,
+                 proc_store=None):
         # The registry is injected (a test can hand over a temp config's models)
         # and defaults to the one loaded from models.yaml at import.
         self.models = MODELS if models is None else models
         self.state_dir = Path(state_dir) if state_dir else STATE_DIR
         self.store = store or StateStore(self.state_dir / "state.json")
+        # Launch records that outlive this process: a `switchboard switch` is a
+        # fresh process, and it has to be able to stop what an earlier one
+        # started (see ProcStore).
+        self.procs = proc_store or ProcStore(self.state_dir / "procs.json")
         self.health_check_fn = health_check_fn or self._http_health
         self.wait_port_free_fn = wait_port_free_fn or self._wait_for_port_free
         self.poll_interval = poll_interval
@@ -318,6 +409,29 @@ class ModelManager:
                 return False
             time.sleep(self.poll_interval)
 
+    def _wait_pg_gone(self, pgid, timeout):
+        """Wait for a whole process group to disappear.
+
+        The counterpart of Popen.wait(timeout=) for a model this process did not
+        launch: the pid on record is the group leader, so signal 0 to the group
+        tells us whether any member is left. Raises subprocess.TimeoutExpired
+        with the same meaning as Popen.wait's.
+        """
+        deadline = time.time() + max(timeout, 0)
+        while True:
+            try:
+                os.killpg(pgid, 0)   # signal 0: existence check, nothing signalled
+            except ProcessLookupError:
+                return 0             # the whole group is gone
+            except PermissionError:
+                return 0             # not ours to signal; nothing to wait for
+            live = pgid_live_members(pgid)
+            if live is not None and not live:
+                return 0             # only reaped-or-zombie members left
+            if time.time() >= deadline:
+                raise subprocess.TimeoutExpired(pgid, timeout)
+            time.sleep(min(0.2, self.poll_interval or 0.2))
+
     def _log_path(self, model_id):
         """Per-model server log: <state dir>/<model>.log (~/.switchboard)."""
         p = self.state_dir / f"{model_id}.log"
@@ -332,9 +446,24 @@ class ModelManager:
             result = subprocess.run(spec["stop"], capture_output=True, text=True)
             return result.returncode == 0
         proc = self._procs.pop(model_id, None)
-        if proc is None:
-            return True  # not launched by us / already stopped
-        # Signal the WHOLE tracked process group (setsid => pgid == pid).
+        if proc is not None:
+            pid = proc.pid
+            wait = lambda grace: proc.wait(timeout=grace)      # noqa: E731
+        else:
+            # Not launched by THIS process. A previous `switchboard switch` may
+            # have recorded the group it started: signal that instead of calling
+            # the model already stopped. A pid whose process is gone is
+            # "already stopped", not an error.
+            #
+            # Known window, deliberately not closed: between that process exiting
+            # and this read its pid can be reused by an unrelated process, and we
+            # would then signal that process's group. Closing it needs pidfd or
+            # cgroup tracking — well past what this switchboard needs.
+            pid = self.procs.get(model_id)
+            if pid is None:
+                return True  # not launched by us / already stopped
+            wait = lambda grace: self._wait_pg_gone(pid, grace)  # noqa: E731
+        # Signal the WHOLE process group (setsid => pgid == pid).
         # The SIGTERM grace is per-model: a process-group engine that has to
         # write its conversation state before exiting (q4e) declares the time
         # it needs, and everything else keeps the original 5s. SIGKILL stays
@@ -342,14 +471,17 @@ class ModelManager:
         for sig, grace in ((signal.SIGTERM, spec.get("stop_grace_s", 5)),
                            (signal.SIGKILL, 5)):
             try:
-                os.killpg(os.getpgid(proc.pid), sig)
+                os.killpg(os.getpgid(pid), sig)
             except (ProcessLookupError, PermissionError):
+                self.procs.forget(model_id, pid)   # nothing left to stop
                 return True
             try:
-                proc.wait(timeout=grace)
+                wait(grace)
+                self.procs.forget(model_id, pid)
                 return True
             except subprocess.TimeoutExpired:
                 continue
+        self.procs.forget(model_id, pid)
         return True
 
     def start(self, model_id):
@@ -374,6 +506,9 @@ class ModelManager:
             env=env,
         )
         self._procs[model_id] = proc
+        # Record it for the next process too: the CLI invocation that stops this
+        # model is not this one.
+        self.procs.record(model_id, proc.pid)
         return True
 
     def switch(self, target):
