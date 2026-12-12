@@ -150,7 +150,7 @@ class TestStopFromAnotherProcess(Base):
         self.assertTrue(second.stop("stubborn"))
         elapsed = time.time() - started
         self.assertGreaterEqual(elapsed, 0.9, "SIGTERM grace was skipped")
-        self.assertLess(elapsed, 8, "stop took far longer than the grace")
+        self.assertLess(elapsed, 4, "stop took far longer than the declared 1s grace")
         self.assertTrue(wait_gone(pid), "SIGKILL did not clear the group")
 
     def test_a_systemd_model_is_never_signalled(self):
@@ -178,6 +178,21 @@ class TestStaleness(Base):
         m = self.manager({"fake": spec(["/bin/true"])})
         self.assertTrue(m.stop("fake"))
         self.assertEqual(ProcStore(self.root / "procs.json").load(), {})
+
+    def test_a_successful_stop_of_our_own_launch_keeps_a_newer_record(self):
+        """Same pid-scoping on the path that actually kills something: our group
+        goes down, the record another process has just written stays."""
+        models = {"fake": spec(["/bin/sleep", "300"])}
+        m = self.manager(models)
+        m.start("fake")                       # ours: tracked + recorded
+        newer = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
+        self._kill.append(newer.pid)
+        m.procs.record("fake", newer.pid)     # a newer launch, another process
+
+        self.assertTrue(m.stop("fake"))
+        self.assertEqual(ProcStore(self.root / "procs.json").get("fake"), newer.pid,
+                         "stopping an older launch erased a newer record")
+        self.assertTrue(alive(newer.pid))
 
     def test_stopping_an_old_launch_does_not_erase_a_newer_record(self):
         """forget(pid=...) is pid-scoped: another process's record survives."""

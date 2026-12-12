@@ -83,3 +83,35 @@ restarted (the patch script says so).
 
 **Verification:** a switch-to-then-away-from `q4e` leaves `restored from …` on the
 first start and `… saved` on the stop, both visible in the log.
+
+## FU-3 — FIXED (wi-psb-08): switching away from q4e failed with "could not free port 8080"
+
+**Where:** `P100-switchboard` (`ModelManager`), found by the fresh-install proof's
+self-test on `infer-p100`.
+
+**Symptom:** the self-test switches qwen27b and q4e cleanly and the q4e chat
+answers, but the switch *away* from q4e failed: `could not free port 8080 (q4e
+still listening)`, with the hint that only the process that started it can stop it.
+Reproduced from a shell: `./switchboard switch qwen27b` → rc 2, same error.
+
+**Root cause:** `ModelManager` tracked process-group models in `self._procs`
+(in-memory). That was fine while the long-running web service was the only caller;
+every `switchboard switch` is a fresh process now, so invocation N had no record of
+the group invocation N-1 launched, `stop(q4e)` returned "not launched by us" without
+signalling anything, and the port stayed held.
+
+**Fix (shipped):** launch records persist — `ProcStore` writes `{model_id: pid}` to
+`~/.switchboard/procs.json` (atomic temp + rename) in `start()`, and `stop()` falls
+back to the recorded pid, signalling that group with the same SIGTERM/SIGKILL +
+`stop_grace_s` sequence. The record is dropped after a successful stop (pid-scoped,
+so an older launch's cleanup cannot erase a newer record) and a pid whose process is
+gone counts as already stopped. `systemd` models are untouched. The CLI's busy hint
+now distinguishes "we signalled the recorded group" from "nothing was recorded".
+
+**Evidence (on `infer-p100`, fresh processes):** `switch q4e` → `procs.json` =
+`{"q4e": 374339}`; a *separate* `switch qwen27b` → rc 0, `procs.json` = `{}`, q4e's
+serve pid gone, port 8080 free; `switch q4e` again → healthy, running. Before the
+fix the same sequence printed the `could not free port 8080` error and exited 2.
+
+**Known limit (documented, not closed):** a pid recorded before the launcher exits
+can be reused before a later read; closing that window needs pidfd/cgroup tracking.

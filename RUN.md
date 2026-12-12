@@ -104,6 +104,11 @@ stopping it) and retry.
 `~/.switchboard/state.json` — current model, last switch time, switch
 history (appended on each successful switch).
 
+`~/.switchboard/procs.json` — `{model_id: pid}` for the process-group models the
+CLI started, so a later `switch` can stop a group an earlier one launched (the pid
+is the group's: `start_new_session=True`). Entries are removed once the group is
+gone; a model started before this existed has none and needs one hand-stop.
+
 ## Tests
 
 ```bash

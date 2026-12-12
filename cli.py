@@ -107,13 +107,24 @@ def exit_code_for(result):
 
 BUSY_HINTS = {
     # The manager stops a process-group model by signalling the process group it
-    # started, so a fresh process (every CLI invocation is one) cannot stop one
-    # another process started. Say that, instead of leaving the operator to
-    # guess why the port is still busy.
+    # started, and since launch records persist (procs.json) a fresh process - and
+    # every CLI invocation is one - CAN stop a group another process started. So a
+    # process-group model still on its port after stop() has two causes, and they
+    # want different next steps:
+    #   tracked:   we signalled the recorded group and it did not go away
+    #   untracked: nothing was recorded, so this switchboard never started it (a
+    #              launch from before tracking, or one made by hand)
     "process-group": (
-        "hint: {model} is still listening on {port}, and a process-group model can "
-        "only be stopped by the process that started it. Stop {model} first - send "
-        "SIGTERM to the process group it runs in (see {log}) - then switch."
+        "hint: {model} is still listening on {port} after the process group we "
+        "recorded for it (pid {pid}) was signalled. Check {log}; if it will not "
+        "exit, stop it by hand - `kill -TERM -{pid}` - and switch again."
+    ),
+    "process-group-untracked": (
+        "hint: {model} is still listening on {port} and nothing is recorded for "
+        "it in {procs}, so this switchboard did not start it (a launch from before "
+        "tracking existed, or one made by hand). Stop it once by hand - send SIGTERM "
+        "to the process group it runs in (see {log}) - then switch: the next start "
+        "is recorded and later invocations can stop it themselves."
     ),
     "systemd": (
         "hint: {model} is still listening on {port}; stop its systemd unit first "
@@ -122,8 +133,12 @@ BUSY_HINTS = {
 }
 
 
-def busy_hint(error, models, state_dir=None):
-    """A next step for the failure a fresh process cannot fix by itself, or None."""
+def busy_hint(error, models, state_dir=None, tracked=None):
+    """A next step for a port that will not free, or None.
+
+    `tracked` is the manager's launch record ({model_id: pid}); None means the
+    caller did not say, and the recorded-group wording is used.
+    """
 
     match = re.match(r"could not free port (\d+)", str(error))
     if not match:
@@ -133,14 +148,21 @@ def busy_hint(error, models, state_dir=None):
         (mid for mid, spec in models.items() if str(spec.get("port")) == port), None
     )
     spec = models.get(model_id, {})
-    template = BUSY_HINTS.get(spec.get("kind"))
+    kind = spec.get("kind")
+    pid = None
+    if kind == "process-group" and tracked is not None:
+        pid = tracked.get(model_id)
+        if pid is None:
+            kind = "process-group-untracked"
+    template = BUSY_HINTS.get(kind)
     if not template:
         return None
     # The log path is the manager's runtime root, not a hardcoded default: a
     # config that moves state_root moves the log with it.
     root = pathlib.Path(state_dir) if state_dir else pathlib.Path("~/.switchboard")
     return template.format(
-        model=model_id, port=port, log=f"{root}/{model_id}.log",
+        model=model_id, port=port, pid=pid, procs=f"{root}/procs.json",
+        log=f"{root}/{model_id}.log",
         stop_cmd=" ".join(spec.get("stop") or ["its unit"]),
     )
 
@@ -228,8 +250,11 @@ def main(argv=None, manager=None):
         code = exit_code_for(result)
         print(str(result.get("error") or "switch failed"), file=sys.stderr)
         if code == EXIT_BUSY:
+            procs = getattr(manager, "procs", None)
+            tracked = procs.load() if procs is not None else None
             hint = busy_hint(result.get("error"), manager.models,
-                             getattr(manager, "state_dir", None))
+                             getattr(manager, "state_dir", None),
+                             tracked=tracked)
             if hint:
                 print(hint, file=sys.stderr)
         return code

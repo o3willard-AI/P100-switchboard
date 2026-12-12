@@ -198,15 +198,29 @@ class TestSwitch(CliTestCase):
     def test_port_blocked_says_how_to_clear_it(self):
         # switch() stops every OTHER model in registry order, so the port that
         # will not free belongs to the first one it tries. Here that is the
-        # process-group model, and a fresh process (every CLI invocation is one)
-        # cannot stop a model another process started - say so, with the log.
+        # process-group model and it has no launch record (a launch from before
+        # tracking, or one made by hand) - say so, with the log and procs.json.
         models = {"progone": dict(MODELS["progone"]), "sysone": dict(MODELS["sysone"])}
         manager = self.manager(current="progone", port_free=False, models=models)
         with patch.object(manager, "stop", return_value=True):
             code, _, err = self.run_cli(["switch", "sysone"], manager)
         self.assertEqual(code, cli.EXIT_BUSY)
-        self.assertIn("a process-group model can only be stopped by the process that started it", err)
+        self.assertIn("nothing is recorded for it in", err)
+        self.assertIn("the next start is recorded", err)
         self.assertIn(f"{self.root}/progone.log", err)  # the manager's real runtime root
+        self.assertIn(f"{self.root}/procs.json", err)
+
+    def test_port_blocked_with_a_recorded_group_names_the_pid(self):
+        # Same failure, but this switchboard did start it: the hint is about the
+        # group it signalled, not about launching it by hand once.
+        models = {"progone": dict(MODELS["progone"]), "sysone": dict(MODELS["sysone"])}
+        manager = self.manager(current="progone", port_free=False, models=models)
+        manager.procs.record("progone", 4242)
+        with patch.object(manager, "stop", return_value=True):
+            code, _, err = self.run_cli(["switch", "sysone"], manager)
+        self.assertEqual(code, cli.EXIT_BUSY)
+        self.assertIn("after the process group we recorded for it (pid 4242)", err)
+        self.assertNotIn("nothing is recorded", err)
 
     def test_port_blocked_on_a_systemd_model_points_at_its_unit(self):
         # Registry order decides who is tried first: here the systemd model is
