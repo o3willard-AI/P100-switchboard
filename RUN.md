@@ -61,19 +61,18 @@ Symlink it onto your PATH (`ln -s "$PWD/switchboard" ~/.local/bin/`) or call it
 as `./switchboard`. It reads the same `models.yaml` as the service and prints
 plain text only.
 
-Caveat: a process-group model is stopped by signalling the process group it was
-started in, so only the process that started it can stop it. The long-running
-web service keeps that handle; a one-shot `switchboard switch` does not. In
-practice that means a process-group model started by the CLI has to be stopped
-by hand (the CLI prints the hint, and `~/.switchboard/<id>.log` names the
-process) before the next switch. systemd models (`qwen27b`) are unaffected.
+Process-group models are tracked across CLI invocations: `start()` records the
+launched process group's pid in `~/.switchboard/procs.json`, and a later `switch`
+reads it back and signals that group. A model started before tracking existed has
+no record and needs one hand-stop (the CLI's hint says so). systemd models
+(`qwen27b`) are unaffected.
 
 Model ids: `qwen27b` (systemd `llama-server`, :1234), `q4e`
 (process group, :8080), `flashnext` (process group, :8081).
 Each model has a DISTINCT port on purpose: an agent harness pointed
 at the wrong (not-currently-running) model gets connection-refused
 instead of talking to a different model. Load times: ~60s (qwen27b),
-~5 min (q4e and flashnext); the UI shows elapsed time during
+~2-3 min (q4e), ~5 min (flashnext); the UI shows elapsed time during
 a switch.
 
 ## Model registry
@@ -93,12 +92,9 @@ Per-model server logs are tee'd to
 `~/.switchboard/<model>.log` (stdout+stderr) so a failed `run.sh`
 has a visible reason.
 
-Restart note: process-group tracking is in-memory only — after the
-app restarts it cannot stop a model it did not launch. If the previous
-model's port is still occupied, `POST /api/switch/<id>` now returns a
-clear `could not free port N` error instead of attempting to bind an
-occupied port; stop the orphan manually (or restart the app after
-stopping it) and retry.
+If a model's port is still occupied (a model started by hand, or a launch from
+before tracking existed), `switch` returns a clear `could not free port N` error
+rather than attempting to bind an occupied port; stop the orphan and retry.
 
 ## State
 
