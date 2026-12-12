@@ -35,7 +35,7 @@ Commit identity: `o3willard-AI <stephen.blankenship@gmail.com>`.
 Clone/auth: clone with a clean URL; authenticate pushes with the GitHub PAT in
 your local `otk.txt` (never a token-in-URL).
 
-The reference box is `infer-p100` (192.168.101.16): the live Scream-P100
+The reference box is `infer-p100` (192.0.2.16): the live Scream-P100
 checkout (`~/Scream-P100`), the models (`/data/qwen4-35b-q4e`, `/data/flash-next`),
 and the dense model (`~/models/Qwen3.8-27B-UD-Q5_K_M.gguf` + `~/llama.cpp-kmic`)
 are all there to inspect.

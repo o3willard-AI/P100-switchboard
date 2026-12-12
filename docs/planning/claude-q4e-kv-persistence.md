@@ -21,7 +21,7 @@ only the *delta* (new tokens since the save) is prefilled.
 
 ## Where the code lives
 
-- Box: `infer-p100` (`192.168.101.16`), user `sblanken`, `sshpass -p <lab password>`.
+- Box: `infer-p100` (`192.0.2.16`), user `sblanken`, `sshpass -p <lab password>`.
 - Engine: `~/Scream-P100/engine-q4e/src/`
   - `q4e.cu` (~3800 lines) — the engine: model, KV cache, kernels.
   - `q4e_serve.cpp` / `q4e_serve.hpp` — the OpenAI-compatible server, slots,

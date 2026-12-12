@@ -35,7 +35,7 @@ python3 app.py
 ```
 
 Serves on **0.0.0.0:9000**. Open `http://infer-p100:9000` (or
-`http://192.168.101.16:9000`) in a browser.
+`http://192.0.2.16:9000`) in a browser.
 
 LAN-trusted, no auth — never expose port 9000 beyond the LAN.
 

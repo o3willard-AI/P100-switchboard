@@ -24,7 +24,7 @@ is the verification (a Python one-liner must parse the manifest, and
 `o3willard-AI <stephen.blankenship@gmail.com>`. Clone with a clean URL, push
 with the GitHub PAT in your local `otk.txt` (never a token-in-URL).
 
-The box you can inspect is `infer-p100` (192.168.101.16); ssh as `sblanken` with
+The box you can inspect is `infer-p100` (192.0.2.16); ssh as `sblanken` with
 the lab password. The models and the engine's `profile.json` live there.
 
 ## Initiation

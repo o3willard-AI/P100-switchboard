@@ -21,7 +21,7 @@ Cut the branch fresh from current `main`. Never work on an existing/stale branch
 ## Project
 
 `model-switcher` is a single-file Flask app (`app.py`) that runs **on the
-infer-p100 box** (`192.168.101.16`) and switches between the inference models
+infer-p100 box** (`192.0.2.16`) and switches between the inference models
 there — only one model runs at a time (VRAM limit). Web UI on `:9000`, plus
 `GET /api/status` and `POST /api/switch/<id>`.
 

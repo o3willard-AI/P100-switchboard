@@ -26,7 +26,7 @@ Two defects to fix in the `q4e` engine's save/restore path:
 
 ## Where the code lives
 
-- Box: `infer-p100` (`192.168.101.16`), user `sblanken`, `sshpass -p <lab password>`.
+- Box: `infer-p100` (`192.0.2.16`), user `sblanken`, `sshpass -p <lab password>`.
 - Engine: `~/Scream-P100/engine-q4e/src/`
   - `q4e.cu` — the engine: `state_fingerprint()`, `save_conv()` /
     `save_convs()`, `restore_conv()`, `conv_parts()`, `parked_parts()`,

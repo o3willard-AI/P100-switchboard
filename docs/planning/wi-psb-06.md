@@ -42,7 +42,7 @@ Commit identity: `o3willard-AI <stephen.blankenship@gmail.com>`.
 Clone/auth: clone with a clean URL; authenticate pushes with the GitHub PAT in
 your local `otk.txt` (never a token-in-URL).
 
-The reference box is `infer-p100` (192.168.101.16); the Strata checkout to read
+The reference box is `infer-p100` (192.0.2.16); the Strata checkout to read
 is `/data/qwen4-35b-q4e/strata-v0.2.9/serve/`.
 
 ## Initiation
