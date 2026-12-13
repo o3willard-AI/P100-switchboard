@@ -84,9 +84,9 @@ needs to use the current model:
 current: q4e
 health: healthy
 connect: http://infer-p100:8080/v1/chat/completions (model: qwen4-35b-a3b-ud-q4_k_xl)
-qwen27b  Qwen3-27B (llama-server)  systemd       1234  stopped
-q4e      Q4E (Strata)              process-group 8080  running
-flashnext Flash-Next ...           process-group 8081  stopped
+qwen27b  Qwen3.8-27B (Q5_K_M)          systemd        1234  stopped
+q4e      Qwen4-35B-A3B (q4e)           process-group  8080  running
+flashnext Flash-Next 125B (UD-Q4_K_XL)  process-group  8081  stopped
 ```
 
 `connect: none` means nothing is running (or the current model has not passed
