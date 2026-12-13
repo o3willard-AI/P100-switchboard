@@ -946,3 +946,67 @@ class TestConfigRegistry(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTickSeam(unittest.TestCase):
+    """wi-psb-09: every blocking wait calls tick_fn once per poll.
+
+    The waits are where a load's minutes go, so a progress indicator hangs off
+    them; if a wait stopped ticking, `switchboard switch` would show one frozen
+    frame for the whole load.
+    """
+
+    def manager(self, **kwargs):
+        return ModelManager(store=MagicMock(), poll_interval=0,
+                            state_dir=RUNTIME, **kwargs)
+
+    def test_the_health_poll_ticks_on_every_iteration(self):
+        ticks = []
+        health = MagicMock(side_effect=[False, False, False, True])
+        manager = self.manager(health_check_fn=health,
+                               tick_fn=lambda: ticks.append(1))
+        spec = {"port": 9999, "health_path": "/health"}
+        self.assertTrue(manager._wait_healthy(spec, timeout=5))
+        self.assertEqual(health.call_count, 4)   # 3 unhealthy polls, then ready
+        self.assertEqual(len(ticks), 4)          # a tick at the top of each
+
+    def test_the_health_poll_ticks_through_the_whole_load(self):
+        # 2-5 minutes of load = many unhealthy polls; a tick per poll is what
+        # keeps the spinner moving for all of them.
+        ticks = []
+        health = MagicMock(side_effect=[False] * 12 + [True])
+        manager = self.manager(health_check_fn=health,
+                               tick_fn=lambda: ticks.append(1))
+        self.assertTrue(manager._wait_healthy({"port": 9999, "health_path": "/health"},
+                                              timeout=60))
+        self.assertEqual(len(ticks), 13)  # every poll of the load, not just the first
+
+    def test_the_port_free_wait_ticks(self):
+        ticks = []
+        manager = self.manager(tick_fn=lambda: ticks.append(1))
+        with patch.object(manager, "_raw_port_free", side_effect=[False, False, True]):
+            self.assertTrue(manager._wait_for_port_free(8080, timeout=5))
+        self.assertEqual(len(ticks), 3)  # two polls found it held, the third free
+
+    def test_the_group_gone_wait_ticks(self):
+        ticks = []
+        manager = self.manager(tick_fn=lambda: ticks.append(1))
+        with patch("app.os.killpg"), patch("app.pgid_live_members",
+                                           side_effect=[{1}, {1}, set()]):
+            self.assertEqual(manager._wait_pg_gone(1234, timeout=5), 0)
+        self.assertEqual(len(ticks), 3)  # q4e's save takes minutes: ticks all through
+
+    def test_the_vram_wait_ticks(self):
+        ticks = []
+        manager = self.manager(tick_fn=lambda: ticks.append(1))
+        busy = MagicMock(returncode=0, stdout="9000\n9000\n")
+        idle = MagicMock(returncode=0, stdout="10\n10\n")
+        with patch("app.subprocess.run", side_effect=[busy, busy, idle]):
+            self.assertTrue(manager._wait_vram_idle(timeout=5))
+        self.assertEqual(len(ticks), 3)
+
+    def test_a_manager_without_a_tick_fn_is_fine(self):
+        # The web app and every older test construct managers with no tick.
+        manager = self.manager()
+        manager._wait_healthy({"port": 9999, "health_path": "/health"}, timeout=0)
+        manager.tick_fn()

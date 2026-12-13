@@ -317,7 +317,7 @@ class ModelManager:
     def __init__(self, store=None, health_check_fn=None,
                  wait_port_free_fn=None, poll_interval=2,
                  wait_vram_idle_fn=None, models=None, state_dir=None,
-                 proc_store=None):
+                 proc_store=None, tick_fn=None):
         # The registry is injected (a test can hand over a temp config's models)
         # and defaults to the one loaded from models.yaml at import.
         self.models = MODELS if models is None else models
@@ -331,6 +331,13 @@ class ModelManager:
         self.wait_port_free_fn = wait_port_free_fn or self._wait_for_port_free
         self.poll_interval = poll_interval
         self.wait_vram_idle_fn = wait_vram_idle_fn or self._wait_vram_idle
+        # Called once per poll iteration of every blocking wait (port free, VRAM
+        # idle, healthy, group gone). The wait is the only place that knows a
+        # load is still in progress, so it is what a caller hangs a progress
+        # indicator on: `switchboard switch` sets its spinner's tick here and the
+        # spinner updates for the whole load. Default is a no-op so the web app
+        # and the tests need to know nothing about it.
+        self.tick_fn = tick_fn or (lambda: None)
         # pid -> subprocess.Popen, for process-group models (tracked PID/pgid,
         # never string matching).
         self._procs = {}
@@ -358,6 +365,7 @@ class ModelManager:
     def _wait_for_port_free(self, port, timeout=60):
         deadline = time.time() + timeout
         while time.time() < deadline:
+            self.tick_fn()
             if self._raw_port_free(port):
                 return True
             time.sleep(self.poll_interval)
@@ -367,6 +375,7 @@ class ModelManager:
         """Poll /health until ready or timeout. Returns True when healthy."""
         deadline = time.time() + timeout
         while time.time() < deadline:
+            self.tick_fn()
             if self.health_check_fn(spec["port"], spec["health_path"]):
                 return True
             time.sleep(self.poll_interval)
@@ -386,6 +395,7 @@ class ModelManager:
         """
         deadline = time.time() + timeout
         while True:
+            self.tick_fn()
             try:
                 result = subprocess.run(
                     ["nvidia-smi", "--query-gpu=memory.used",
@@ -419,6 +429,7 @@ class ModelManager:
         """
         deadline = time.time() + max(timeout, 0)
         while True:
+            self.tick_fn()
             try:
                 os.killpg(pgid, 0)   # signal 0: existence check, nothing signalled
             except ProcessLookupError:

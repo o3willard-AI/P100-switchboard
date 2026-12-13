@@ -28,9 +28,12 @@ is always the first field.
 """
 
 import argparse
+import itertools
 import pathlib
 import re
+import socket
 import sys
+import time
 
 from app import ModelManager, load_registry
 
@@ -196,13 +199,91 @@ def render_list(payload, models):
     return _rows(payload, models, _list_state)
 
 
+def connect_line(payload, models=None):
+    """What a client needs to use the current model: endpoint + API model name.
+
+    `switching:` was dropped from this output: `switchboard switch` blocks for
+    the whole load, so nobody reads mid-switch state from a second terminal, and
+    the operator wants the endpoint far more than the transition.
+    """
+    current = payload.get("current")
+    entry = (payload.get("models") or {}).get(current) if current else None
+    if not entry or entry.get("status") != "running":
+        # Nothing running, or the current model has not passed health yet.
+        return "connect: none"
+    # The model binds 0.0.0.0 and is used over the LAN, so the host is the box
+    # this CLI runs on, not localhost.
+    host = socket.gethostname() or "localhost"
+    api_name = entry.get("model") or (models or {}).get(current, {}).get("model") or current
+    return (f"connect: http://{host}:{entry.get('port')}/v1/chat/completions"
+            f" (model: {api_name})")
+
+
+def _clock_text(seconds):
+    """`mm:ss` — minutes are not capped: a long load reads 07:31, not 00:31."""
+    total = int(seconds)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+class Spinner:
+    """A one-line work indicator on stderr, for a wait that prints nothing.
+
+    Writes a rotating frame plus `label ... mm:ss` and redraws at most every
+    `interval` seconds. Writes NOTHING when the stream is not a TTY: a script
+    that pipes this CLI must see one clean record per line on stdout and stderr
+    alike, with no spinner frames or cursor control in either.
+
+    `tick()` is what the manager's blocking waits call, so the frames keep coming
+    through the health poll (the long phase of a load, 2-5 min); `finish()`
+    clears the line so whatever prints next starts clean.
+    """
+
+    FRAMES = "|/-\\"
+
+    def __init__(self, label, stream=None, interval=0.5, clock=time.monotonic):
+        self.label = label
+        self.stream = sys.stderr if stream is None else stream
+        self.interval = interval
+        self.clock = clock
+        self.frames = itertools.cycle(self.FRAMES)
+        self.started = clock()
+        self._last = None
+        isatty = getattr(self.stream, "isatty", None)
+        self.enabled = bool(isatty()) if callable(isatty) else False
+        self.tick(force=True)
+
+    def _draw(self):
+        self.stream.write("\r\x1b[K%s %s ... %s"
+                          % (next(self.frames), self.label,
+                             _clock_text(self.clock() - self.started)))
+        self.stream.flush()
+        # A completed line is what a TTY log ends up with when the run dies
+        # mid-load; keep the carriage return as the only thing pending.
+
+    def tick(self, force=False):
+        """Draw the next frame if it is due. Cheap; call it on every poll."""
+        if not self.enabled:
+            return False
+        now = self.clock()
+        if not force and self._last is not None and now - self._last < self.interval:
+            return False
+        self._last = now
+        self._draw()
+        return True
+
+    def finish(self):
+        """Clear the indicator line. Nothing is written when it is disabled."""
+        if self.enabled:
+            self.stream.write("\r\x1b[K")
+            self.stream.flush()
+
+
 def render_status(payload, models):
     """Lines for `switchboard status` / the tail of a successful switch."""
-    switching = payload.get("switching")
     lines = [
         f"current: {payload.get('current') or 'none'}",
         f"health: {payload.get('health') or 'none'}",
-        f"switching: {switching['from'] + ' -> ' + switching['to'] if switching else 'none'}",
+        connect_line(payload, models),
     ]
     if payload.get("stale_current"):
         # state.json names a model the registry no longer defines
@@ -245,7 +326,15 @@ def main(argv=None, manager=None):
         print("\n".join(render_status(manager.status(), manager.models)))
         return EXIT_OK
 
-    result = manager.switch(args.model_id)
+    # The wait is minutes long and prints nothing of its own, so the operator
+    # gets a spinner: attached here, for `switch` only - `list` and `status`
+    # return immediately and must stay one clean record per line.
+    spin = Spinner(f"switching to {args.model_id}")
+    manager.tick_fn = spin.tick
+    try:
+        result = manager.switch(args.model_id)
+    finally:
+        spin.finish()
     if not result.get("success"):
         code = exit_code_for(result)
         print(str(result.get("error") or "switch failed"), file=sys.stderr)
