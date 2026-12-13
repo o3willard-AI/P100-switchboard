@@ -331,12 +331,12 @@ class ModelManager:
         self.wait_port_free_fn = wait_port_free_fn or self._wait_for_port_free
         self.poll_interval = poll_interval
         self.wait_vram_idle_fn = wait_vram_idle_fn or self._wait_vram_idle
-        # Called once per poll iteration of every blocking wait (port free, VRAM
-        # idle, healthy, group gone). The wait is the only place that knows a
-        # load is still in progress, so it is what a caller hangs a progress
-        # indicator on: `switchboard switch` sets its spinner's tick here and the
-        # spinner updates for the whole load. Default is a no-op so the web app
-        # and the tests need to know nothing about it.
+        # Called from every blocking wait (port free, VRAM idle, healthy, group
+        # gone) at least every TICK_INTERVAL while the wait runs. The wait is the
+        # only place that knows a load is still in progress, so it is what a
+        # caller hangs a progress indicator on: `switchboard switch` sets its
+        # spinner's tick here and the spinner moves for the whole load. Default
+        # is a no-op, so the web app and every older test need know nothing.
         self.tick_fn = tick_fn or (lambda: None)
         # pid -> subprocess.Popen, for process-group models (tracked PID/pgid,
         # never string matching).
@@ -362,23 +362,42 @@ class ModelManager:
         finally:
             s.close()
 
+    TICK_INTERVAL = 0.5
+
+    def _poll_pause(self, poll=None):
+        """Sleep one poll interval, ticking at least every TICK_INTERVAL.
+
+        The probes stay on `poll_interval` (2s upstream: one health request per
+        2s is plenty), but a progress indicator has to move faster than that or
+        it looks frozen - measured on the box, the first cut redrew once per 2s
+        poll, and the brief asks for ~0.5s. So the pause is sliced, and the tick
+        comes before each slice: a manager with poll_interval=0 (tests) still
+        gets exactly one tick per poll.
+        """
+        remaining = max(self.poll_interval if poll is None else poll, 0)
+        while True:
+            self.tick_fn()
+            if remaining <= 0:
+                return
+            slice_s = min(self.TICK_INTERVAL, remaining)
+            time.sleep(slice_s)
+            remaining -= slice_s
+
     def _wait_for_port_free(self, port, timeout=60):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            self.tick_fn()
             if self._raw_port_free(port):
                 return True
-            time.sleep(self.poll_interval)
+            self._poll_pause()
         return self._raw_port_free(port)
 
     def _wait_healthy(self, spec, timeout):
         """Poll /health until ready or timeout. Returns True when healthy."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            self.tick_fn()
             if self.health_check_fn(spec["port"], spec["health_path"]):
                 return True
-            time.sleep(self.poll_interval)
+            self._poll_pause()
         return self.health_check_fn(spec["port"], spec["health_path"])
 
     def _wait_vram_idle(self, timeout=180, threshold_mib=512):
@@ -395,7 +414,6 @@ class ModelManager:
         """
         deadline = time.time() + timeout
         while True:
-            self.tick_fn()
             try:
                 result = subprocess.run(
                     ["nvidia-smi", "--query-gpu=memory.used",
@@ -417,7 +435,7 @@ class ModelManager:
                 return True
             if time.time() >= deadline:
                 return False
-            time.sleep(self.poll_interval)
+            self._poll_pause()
 
     def _wait_pg_gone(self, pgid, timeout):
         """Wait for a whole process group to disappear.
@@ -429,7 +447,6 @@ class ModelManager:
         """
         deadline = time.time() + max(timeout, 0)
         while True:
-            self.tick_fn()
             try:
                 os.killpg(pgid, 0)   # signal 0: existence check, nothing signalled
             except ProcessLookupError:
@@ -441,7 +458,7 @@ class ModelManager:
                 return 0             # only reaped-or-zombie members left
             if time.time() >= deadline:
                 raise subprocess.TimeoutExpired(pgid, timeout)
-            time.sleep(min(0.2, self.poll_interval or 0.2))
+            self._poll_pause(poll=min(0.2, self.poll_interval or 0.2))
 
     def _log_path(self, model_id):
         """Per-model server log: <state dir>/<model>.log (~/.switchboard)."""

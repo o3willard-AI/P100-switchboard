@@ -257,8 +257,6 @@ class Spinner:
                           % (next(self.frames), self.label,
                              _clock_text(self.clock() - self.started)))
         self.stream.flush()
-        # A completed line is what a TTY log ends up with when the run dies
-        # mid-load; keep the carriage return as the only thing pending.
 
     def tick(self, force=False):
         """Draw the next frame if it is due. Cheap; call it on every poll."""

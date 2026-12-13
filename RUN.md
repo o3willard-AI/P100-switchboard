@@ -75,6 +75,9 @@ the box's own hostname, because the models bind `0.0.0.0`.
 a rotating frame, `switching to <id> ... mm:ss` (elapsed), redrawn every half
 second, and cleared before the status output. Only when stderr is a TTY: a piped
 run sees no frames and no cursor control, so scripts still get one record per line.
+The half-second cadence comes from the manager, not the CLI: each wait pauses
+between health probes in 0.5s slices and ticks the indicator on every slice, while
+the probes themselves stay on `poll_interval`.
 
 Process-group models are tracked across CLI invocations: `start()` records the
 launched process group's pid in `~/.switchboard/procs.json`, and a later `switch`

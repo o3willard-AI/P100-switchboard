@@ -99,7 +99,8 @@ actually wants out of `status`.
 stderr is a terminal**: a rotating frame plus `switching to <id> ... mm:ss`
 (elapsed, updating every half second for the whole load). Every blocking wait in
 the manager ticks it, so it keeps moving through the health poll, which is where
-the minutes go. Piped or redirected, the CLI writes no frames and no cursor
+the minutes go — that poll still probes `/health` on its own `poll_interval`, the
+pause between probes is what is sliced. Piped or redirected, the CLI writes no frames and no cursor
 control: stdout and stderr stay one clean record per line for scripts.
 
 ## Models
