@@ -51,7 +51,7 @@ LAN-trusted, no auth — never expose port 9000 beyond the LAN.
 
 ```
 ./switchboard list           # id name kind port running|stopped
-./switchboard status         # current model, health, per-model status
+./switchboard status         # current model, health, connect info, model states
 ./switchboard switch q4e     # stop the rest, start q4e, wait for /health
 ```
 
@@ -60,6 +60,24 @@ progress, `2` port or VRAM would not free, `3` health timeout, `4` usage error.
 Symlink it onto your PATH (`ln -s "$PWD/switchboard" ~/.local/bin/`) or call it
 as `./switchboard`. It reads the same `models.yaml` as the service and prints
 plain text only.
+
+`status`, and the tail of a successful `switch`, end with a `connect:` line:
+
+```
+connect: http://infer-p100:8080/v1/chat/completions (model: qwen4-35b-a3b-ud-q4_k_xl)
+```
+
+That is the OpenAI-compatible endpoint plus the API model name (the registry's
+`model` key) for the current model; `connect: none` when nothing runs. The host is
+the box's own hostname, because the models bind `0.0.0.0`.
+
+`switch` waits minutes with nothing on screen, so it prints a spinner on stderr —
+a rotating frame, `switching to <id> ... mm:ss` (elapsed), redrawn every half
+second, and cleared before the status output. Only when stderr is a TTY: a piped
+run sees no frames and no cursor control, so scripts still get one record per line.
+The half-second cadence comes from the manager, not the CLI: each wait pauses
+between health probes in 0.5s slices and ticks the indicator on every slice, while
+the probes themselves stay on `poll_interval`.
 
 Process-group models are tracked across CLI invocations: `start()` records the
 launched process group's pid in `~/.switchboard/procs.json`, and a later `switch`

@@ -946,3 +946,91 @@ class TestConfigRegistry(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTickSeam(unittest.TestCase):
+    """wi-psb-09: every blocking wait calls tick_fn once per poll.
+
+    The waits are where a load's minutes go, so a progress indicator hangs off
+    them; if a wait stopped ticking, `switchboard switch` would show one frozen
+    frame for the whole load.
+    """
+
+    def manager(self, **kwargs):
+        kwargs.setdefault("poll_interval", 0)
+        return ModelManager(store=MagicMock(), state_dir=RUNTIME, **kwargs)
+
+    def test_the_health_poll_ticks_on_every_iteration(self):
+        ticks = []
+        health = MagicMock(side_effect=[False, False, False, True])
+        manager = self.manager(health_check_fn=health,
+                               tick_fn=lambda: ticks.append(1))
+        spec = {"port": 9999, "health_path": "/health"}
+        self.assertTrue(manager._wait_healthy(spec, timeout=5))
+        self.assertEqual(health.call_count, 4)  # 3 unhealthy polls, then ready
+        self.assertEqual(len(ticks), 3)         # one tick per poll that pauses
+
+    def test_the_health_poll_ticks_through_the_whole_load(self):
+        # 2-5 minutes of load = many unhealthy polls; a tick per poll is what
+        # keeps the spinner moving for all of them.
+        ticks = []
+        health = MagicMock(side_effect=[False] * 12 + [True])
+        manager = self.manager(health_check_fn=health,
+                               tick_fn=lambda: ticks.append(1))
+        self.assertTrue(manager._wait_healthy({"port": 9999, "health_path": "/health"},
+                                              timeout=60))
+        self.assertEqual(len(ticks), 12)  # every poll of the load, not just the first
+
+    def test_the_port_free_wait_ticks(self):
+        ticks = []
+        manager = self.manager(tick_fn=lambda: ticks.append(1))
+        with patch.object(manager, "_raw_port_free", side_effect=[False, False, True]):
+            self.assertTrue(manager._wait_for_port_free(8080, timeout=5))
+        self.assertEqual(len(ticks), 2)  # polls that found it held, not the free one
+
+    def test_the_group_gone_wait_ticks(self):
+        ticks = []
+        manager = self.manager(tick_fn=lambda: ticks.append(1))
+        with patch("app.os.killpg"), patch("app.pgid_live_members",
+                                           side_effect=[{1}, {1}, set()]):
+            self.assertEqual(manager._wait_pg_gone(1234, timeout=5), 0)
+        # It ticks on the way through the wait (twice per 0.2s pause: at the
+        # start of the slice and when the pause ends), not once for the lot.
+        self.assertGreaterEqual(len(ticks), 2)
+
+    def test_the_vram_wait_ticks(self):
+        ticks = []
+        manager = self.manager(tick_fn=lambda: ticks.append(1))
+        busy = MagicMock(returncode=0, stdout="9000\n9000\n")
+        idle = MagicMock(returncode=0, stdout="10\n10\n")
+        with patch("app.subprocess.run", side_effect=[busy, busy, idle]):
+            self.assertTrue(manager._wait_vram_idle(timeout=5))
+        self.assertEqual(len(ticks), 2)
+
+    def test_a_manager_without_a_tick_fn_is_fine(self):
+        # The web app and every older test construct managers with no tick.
+        manager = self.manager()
+        manager._wait_healthy({"port": 9999, "health_path": "/health"}, timeout=0)
+        manager.tick_fn()
+
+    def test_the_pause_ticks_every_half_second_of_a_two_second_poll(self):
+        # Measured on the box: ticking once per 2s poll LOOKS frozen. The probes
+        # stay at poll_interval; the indicator must not.
+        ticks, sleeps = [], []
+        manager = self.manager(poll_interval=2, tick_fn=lambda: ticks.append(1))
+        with patch("app.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            # one unhealthy poll at 2s, then ready
+            manager.health_check_fn = MagicMock(side_effect=[False, True])
+            self.assertTrue(manager._wait_healthy({"port": 9999, "health_path": "/health"},
+                                                  timeout=30))
+        self.assertEqual(sleeps, [0.5, 0.5, 0.5, 0.5])  # 2s in 0.5s slices
+        # ticks at 0, 0.5, 1.0, 1.5, 2.0 - one per slice plus the closing one
+        self.assertEqual(len(ticks), 5)
+        self.assertLessEqual(manager.TICK_INTERVAL, 0.5)
+
+    def test_the_pause_does_not_overshoot_a_short_poll_interval(self):
+        sleeps = []
+        manager = self.manager(poll_interval=0.3, tick_fn=lambda: None)
+        with patch("app.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            manager._poll_pause()
+        self.assertEqual(sleeps, [0.3])

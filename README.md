@@ -60,7 +60,7 @@ The primary interface — plain text, one record per line, no colours.
 
 ```
 switchboard list              # one line per model: id name kind port running|stopped
-switchboard status            # current model, health, per-model status
+switchboard status            # current model, health, connect info, model states
 switchboard switch <id>       # stop the current model, start <id>, wait for health
 ```
 
@@ -75,6 +75,33 @@ the same `ModelManager` as the HTTP API, so the CLI and the web UI agree about
 what is running, and the same `models.yaml` decides what exists. `list` reports
 the concise `running|stopped` view (a current model that is still loading reads
 `stopped` there); `status` shows the exact state.
+
+`status`, and the tail of a successful `switch`, end with a `connect:` line: the
+OpenAI-compatible endpoint plus the API model name — what a client (or an agent)
+needs to use the current model:
+
+```
+current: q4e
+health: healthy
+connect: http://infer-p100:8080/v1/chat/completions (model: qwen4-35b-a3b-ud-q4_k_xl)
+qwen27b  Qwen3-27B (llama-server)  systemd       1234  stopped
+q4e      Q4E (Strata)              process-group 8080  running
+flashnext Flash-Next ...           process-group 8081  stopped
+```
+
+`connect: none` means nothing is running (or the current model has not passed
+health yet). The host is `socket.gethostname()` — the models bind `0.0.0.0` and are
+reached over the LAN. This replaced a `switching:` line: `switch` blocks for the
+whole load, so nobody reads mid-switch state, and the endpoint is what an operator
+actually wants out of `status`.
+
+`switch` shows a work indicator while it blocks — on **stderr only, only when
+stderr is a terminal**: a rotating frame plus `switching to <id> ... mm:ss`
+(elapsed, updating every half second for the whole load). Every blocking wait in
+the manager ticks it, so it keeps moving through the health poll, which is where
+the minutes go — that poll still probes `/health` on its own `poll_interval`, the
+pause between probes is what is sliced. Piped or redirected, the CLI writes no frames and no cursor
+control: stdout and stderr stay one clean record per line for scripts.
 
 ## Models
 
